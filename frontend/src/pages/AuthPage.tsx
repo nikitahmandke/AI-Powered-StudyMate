@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { Navigate, useNavigate } from "react-router-dom";
-import { AlertCircle, Award, CheckCircle2, Loader2, Lock, Mail, User as UserIcon } from "lucide-react";
+import { AlertCircle, Award, Loader2, Lock, Mail, User as UserIcon } from "lucide-react";
 import { ApiError } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 
@@ -45,7 +45,7 @@ export default function AuthPage() {
   return (
     <div className="flex min-h-screen flex-col lg:flex-row">
       {/* Left Hero Panel */}
-      <div className="flex flex-col justify-between bg-slate-900 p-8 text-white lg:w-5/12 lg:p-12">
+      <div className="flex flex-col justify-center bg-slate-900 p-8 text-white lg:w-5/12 lg:p-12">
         <div>
           <div className="inline-flex items-center gap-2.5 rounded-full bg-indigo-500/20 px-3.5 py-1.5 text-xs font-semibold text-indigo-300">
             <Award className="h-4 w-4" />
@@ -58,21 +58,6 @@ export default function AuthPage() {
             Powered by local CPU fine-tuned models (DistilBERT, TrOCR, BGE-small, FLAN-T5 LoRA, and XGBoost)
             orchestrated through 5 collaborating LangGraph agents — with strict user isolation and grounded citations.
           </p>
-        </div>
-
-        <div className="mt-8 space-y-3 border-t border-slate-800 pt-6 text-xs text-slate-300">
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-sky-400" />
-            <span>Metric 1: Material Coverage mapped dynamically to any uploaded syllabus</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-teal-400" />
-            <span>Metric 2: Study Completion tracked per scheduled session & SM-2 revision</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-amber-400" />
-            <span>Metric 3: Topic Mastery assessed strictly from verified quiz performance</span>
-          </div>
         </div>
       </div>
 

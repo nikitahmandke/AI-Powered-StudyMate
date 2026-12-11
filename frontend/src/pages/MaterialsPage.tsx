@@ -8,7 +8,6 @@ import {
   Eye,
   FileUp,
   FolderInput,
-  Headphones,
   Loader2,
   MoreVertical,
   PenTool,
@@ -32,7 +31,7 @@ import type {
   YouTubePreviewResponse,
 } from "../types/api";
 
-type MaterialTab = "documents" | "handwritten" | "youtube" | "media";
+type MaterialTab = "documents" | "handwritten" | "youtube";
 
 export default function MaterialsPage() {
   const [activeTab, setActiveTab] = useState<MaterialTab>("documents");
@@ -68,13 +67,6 @@ export default function MaterialsPage() {
   const [fallbackTitle, setFallbackTitle] = useState("");
   const [fallbackText, setFallbackText] = useState("");
   const [captionFile, setCaptionFile] = useState<File | null>(null);
-
-  // Tab 4: Audio/Video Whisper Transcription + Optional Slide OCR
-  const [mediaFile, setMediaFile] = useState<File | null>(null);
-  const [whisperSize, setWhisperSize] = useState<"base" | "small">("base");
-  const [mediaLang, setMediaLang] = useState("auto");
-  const [extractVideoSlides, setExtractVideoSlides] = useState(false);
-  const mediaInputRef = useRef<HTMLInputElement | null>(null);
 
   // Execution / Job / Preview state
   const [jobs, setJobs] = useState<BackgroundJobItem[]>([]);
@@ -368,42 +360,6 @@ export default function MaterialsPage() {
     }
   };
 
-  const handleUploadMedia = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!mediaFile) {
-      setError("Choose an authorized audio (.mp3, .wav, .m4a) or video (.mp4, .mkv, .webm) lecture file.");
-      return;
-    }
-    setError(null);
-    setNotice(null);
-    setUploading(true);
-    try {
-      const res = await api.uploadMediaLecture({
-        file: mediaFile,
-        subjectId: subjectId || undefined,
-        syllabusId: selectedSyllabusId,
-        modelSize: whisperSize,
-        language: mediaLang,
-        extractVideoSlides,
-        dailyHours,
-      });
-      setMediaFile(null);
-      if (mediaInputRef.current) mediaInputRef.current.value = "";
-      if (res.job_id) {
-        attachJobStream(
-          res.job_id,
-          res.thread_id,
-          "Audio/Video lecture transcribed locally via Whisper INT8 & integrated across StudyMate.",
-          "media_transcription",
-          true
-        );
-      }
-    } catch (err) {
-      setUploading(false);
-      setError(err instanceof ApiError ? err.message : "Media upload failed.");
-    }
-  };
-
   const handleCancelJob = async () => {
     if (!liveJob) return;
     try {
@@ -466,7 +422,7 @@ export default function MaterialsPage() {
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Material Library &amp; Hybrid OCR</h1>
           <p className="mt-1 text-sm text-slate-500">
-            Ingest documents, multi-page handwritten notes, permitted YouTube lecture transcripts, or local audio/video lectures.
+            Ingest documents, multi-page handwritten notes, or permitted YouTube lecture transcripts.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 self-start">
@@ -565,14 +521,13 @@ export default function MaterialsPage() {
         </div>
       )}
 
-      {/* 4 Input Modes Container */}
+      {/* 3 Input Modes Container */}
       <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="mb-4 flex flex-wrap gap-2 border-b border-slate-200 pb-3">
           {[
             { id: "documents" as MaterialTab, label: "Upload Documents", icon: FileUp },
             { id: "handwritten" as MaterialTab, label: "Handwritten Notes", icon: PenTool },
             { id: "youtube" as MaterialTab, label: "YouTube Lecture", icon: Youtube },
-            { id: "media" as MaterialTab, label: "Audio / Video Lecture", icon: Headphones },
           ].map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -905,71 +860,6 @@ export default function MaterialsPage() {
           </div>
         )}
 
-        {/* TAB 4: AUDIO / VIDEO LECTURE (WHISPER CPU INT8) */}
-        {activeTab === "media" && (
-          <form onSubmit={handleUploadMedia} className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="flex flex-col justify-center rounded-xl border-2 border-dashed border-teal-300 bg-teal-50/40 p-5 text-center">
-              <Headphones className="mx-auto h-8 w-8 text-teal-600" />
-              <label className="mt-2 cursor-pointer text-sm font-semibold text-teal-700 hover:underline">
-                <span>{mediaFile ? mediaFile.name : "Choose authorized audio or video lecture"}</span>
-                <input
-                  ref={mediaInputRef}
-                  type="file"
-                  accept=".mp3,.wav,.m4a,.ogg,.flac,.aac,.mp4,.mkv,.webm,.mov,.avi"
-                  className="sr-only"
-                  onChange={(e) => setMediaFile(e.target.files?.[0] ?? null)}
-                />
-              </label>
-              <p className="mt-1 text-xs text-slate-500">MP3, WAV, M4A, MP4, MKV, WEBM (local CPU INT8 Whisper, max 200 MB)</p>
-            </div>
-
-            <div className="flex flex-col justify-between space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700">Whisper Model (CPU INT8)</label>
-                  <select
-                    value={whisperSize}
-                    onChange={(e) => setWhisperSize(e.target.value as "base" | "small")}
-                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
-                  >
-                    <option value="base">faster-whisper-base (Faster)</option>
-                    <option value="small">faster-whisper-small (Higher Accuracy)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-semibold text-slate-700">Spoken Language</label>
-                  <select
-                    value={mediaLang}
-                    onChange={(e) => setMediaLang(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs"
-                  >
-                    <option value="auto">Auto-detect (English / Hindi)</option>
-                    <option value="en">English (en)</option>
-                    <option value="hi">Hindi (hi)</option>
-                  </select>
-                </div>
-              </div>
-              <label className="flex items-center gap-2 text-xs text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={extractVideoSlides}
-                  onChange={(e) => setExtractVideoSlides(e.target.checked)}
-                  className="rounded border-slate-300 text-teal-600"
-                />
-                Optional: Detect &amp; OCR presentation slide changes in video (extra CPU time)
-              </label>
-              <button
-                type="submit"
-                disabled={uploading || !mediaFile}
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-teal-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-700 disabled:opacity-50"
-              >
-                {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Headphones className="h-4 w-4" />}
-                {uploading ? "Transcribing Locally via Whisper..." : "Transcribe & Index Lecture"}
-              </button>
-            </div>
-          </form>
-        )}
-
         {/* Live SSE Progress Bar with Elapsed/ETA Telemetry, Cancel & Retry Controls */}
         {liveJob && (() => {
           const telemetry = (liveJob.result as Record<string, unknown> | null)?.telemetry as
@@ -1058,7 +948,7 @@ export default function MaterialsPage() {
           <div className="p-8 text-center text-xs text-slate-500">Loading documents...</div>
         ) : filteredDocs.length === 0 ? (
           <div className="p-8 text-center text-xs text-slate-500">
-            No study materials uploaded yet. Upload documents, handwritten notes, YouTube lectures, or audio/video above.
+            No study materials uploaded yet. Upload documents, handwritten notes, or YouTube lectures above.
           </div>
         ) : (
           <div className="overflow-x-auto">

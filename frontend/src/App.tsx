@@ -13,8 +13,6 @@ const QuizzesPage = lazy(() => import("./pages/QuizzesPage"));
 const SmartRevisionPage = lazy(() => import("./pages/SmartRevisionPage"));
 const RagChatPage = lazy(() => import("./pages/RagChatPage"));
 const ProgressPage = lazy(() => import("./pages/ProgressPage"));
-const AgentsPage = lazy(() => import("./pages/AgentsPage"));
-const ModelsPage = lazy(() => import("./pages/ModelsPage"));
 
 function PageLoader() {
   return (
@@ -65,8 +63,6 @@ export default function App() {
               <Route path="flashcards" element={<Navigate to="/revision" replace />} />
               <Route path="chat" element={<RagChatPage />} />
               <Route path="progress" element={<ProgressPage />} />
-              <Route path="agents" element={<AgentsPage />} />
-              <Route path="models" element={<ModelsPage />} />
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
