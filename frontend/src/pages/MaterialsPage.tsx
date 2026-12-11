@@ -14,7 +14,6 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
-  Sparkles,
   Square,
   Trash2,
   X,
@@ -41,37 +40,26 @@ export default function MaterialsPage() {
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
 
-  // Shared subject / syllabus / planning preferences
+  // Shared subject / syllabus selection
   const [subjectId, setSubjectId] = useState<string>("");
-  const [dailyHours, setDailyHours] = useState(2.5);
 
   // Tab 1: Upload Documents
   const [file, setFile] = useState<File | null>(null);
-  const [preferHandwritten, setPreferHandwritten] = useState(false);
-  const [ocrMode, setOcrMode] = useState<"fast" | "accurate">("fast");
-  const [pageStart, setPageStart] = useState("");
-  const [pageEnd, setPageEnd] = useState("");
-  const [autoQuiz, setAutoQuiz] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Tab 2: Handwritten Notes (Single or Multi-Page Image Batch / Scanned PDF)
   const [hwFiles, setHwFiles] = useState<File[]>([]);
-  const [hwTitle, setHwTitle] = useState("");
   const hwInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Tab 3: YouTube Lecture + Fallbacks
+  // Tab 3: YouTube Lecture
   const [ytUrl, setYtUrl] = useState("");
   const [ytPreview, setYtPreview] = useState<YouTubePreviewResponse | null>(null);
   const [ytLang, setYtLang] = useState("");
   const [ytPreviewing, setYtPreviewing] = useState(false);
-  const [fallbackTitle, setFallbackTitle] = useState("");
-  const [fallbackText, setFallbackText] = useState("");
-  const [captionFile, setCaptionFile] = useState<File | null>(null);
 
   // Execution / Job / Preview state
   const [jobs, setJobs] = useState<BackgroundJobItem[]>([]);
   const [uploading, setUploading] = useState(false);
-  const [reindexing, setReindexing] = useState(false);
   const [liveJob, setLiveJob] = useState<JobSSEEventPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -164,18 +152,14 @@ export default function MaterialsPage() {
     );
   };
 
-  const selectedSyllabusId = subjects.find((s) => s.id === subjectId)?.latest_syllabus_id ?? undefined;
+  const selectedSubject = subjects.find((s) => s.id === subjectId);
+  const selectedSyllabusId = selectedSubject?.latest_syllabus_id ?? undefined;
+  const effectiveDailyHours = selectedSubject?.daily_hours_pref ?? 2.0;
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file) {
       setError("Please select a PDF, PPTX, DOCX, TXT, or image file.");
-      return;
-    }
-    const parsedStart = pageStart.trim() ? Number(pageStart.trim()) : null;
-    const parsedEnd = pageEnd.trim() ? Number(pageEnd.trim()) : null;
-    if (parsedStart != null && parsedEnd != null && parsedStart > parsedEnd) {
-      setError("PDF Page Start cannot exceed Page End.");
       return;
     }
     setError(null);
@@ -186,18 +170,16 @@ export default function MaterialsPage() {
         file,
         subjectId: subjectId || undefined,
         syllabusId: selectedSyllabusId,
-        preferHandwritten,
-        ocrMode,
-        pageStart: parsedStart,
-        pageEnd: parsedEnd,
-        autoGenerateQuiz: autoQuiz,
-        dailyHours,
+        preferHandwritten: false,
+        ocrMode: "fast",
+        autoGenerateQuiz: false,
+        dailyHours: effectiveDailyHours,
         background: true,
       });
       setFile(null);
       if (fileInputRef.current) fileInputRef.current.value = "";
       if (res.job_id) {
-        attachJobStream(res.job_id, res.thread_id, "Material extracted, classified, indexed, mapped, and planned.");
+        attachJobStream(res.job_id, res.thread_id, "Study material uploaded and indexed cleanly.");
       }
     } catch (err) {
       setUploading(false);
@@ -208,13 +190,7 @@ export default function MaterialsPage() {
   const handleHandwrittenUpload = async (e: React.FormEvent) => {
     e.preventDefault();
     if (hwFiles.length === 0) {
-      setError("Select one or more handwritten notebook photos or scanned PDF.");
-      return;
-    }
-    const parsedStart = pageStart.trim() ? Number(pageStart.trim()) : null;
-    const parsedEnd = pageEnd.trim() ? Number(pageEnd.trim()) : null;
-    if (parsedStart != null && parsedEnd != null && parsedStart > parsedEnd) {
-      setError("PDF Page Start cannot exceed Page End.");
+      setError("Select one or more handwritten notebook photos or a scanned PDF.");
       return;
     }
     setError(null);
@@ -228,33 +204,27 @@ export default function MaterialsPage() {
           subjectId: subjectId || undefined,
           syllabusId: selectedSyllabusId,
           preferHandwritten: true,
-          ocrMode,
-          pageStart: parsedStart,
-          pageEnd: parsedEnd,
-          dailyHours,
+          ocrMode: "fast",
+          dailyHours: effectiveDailyHours,
           background: true,
         });
       } else {
         res = await api.uploadHandwrittenBatch({
           files: hwFiles,
-          title: hwTitle.trim() || undefined,
           subjectId: subjectId || undefined,
           syllabusId: selectedSyllabusId,
-          ocrMode,
-          pageStart: parsedStart,
-          pageEnd: parsedEnd,
-          dailyHours,
+          ocrMode: "fast",
+          dailyHours: effectiveDailyHours,
           background: true,
         });
       }
       setHwFiles([]);
-      setHwTitle("");
       if (hwInputRef.current) hwInputRef.current.value = "";
       if (res.job_id) {
         attachJobStream(
           res.job_id,
           res.thread_id,
-          "Handwritten notes extracted via TrOCR & indexed. Review and edit OCR text if needed.",
+          "Handwritten notes extracted and indexed. Review or edit extracted text anytime from Actions.",
           "ingestion",
           true
         );
@@ -273,7 +243,6 @@ export default function MaterialsPage() {
     try {
       const p = await api.previewYouTube(ytUrl.trim());
       setYtPreview(p);
-      setFallbackTitle(p.title);
       if (p.available_languages.length > 0) {
         setYtLang(p.available_languages[0].language_code);
       }
@@ -296,67 +265,21 @@ export default function MaterialsPage() {
         subject_id: subjectId || undefined,
         syllabus_id: selectedSyllabusId,
         language_code: ytLang || undefined,
-        daily_hours: dailyHours,
+        daily_hours: effectiveDailyHours,
         background: true,
       });
       if (res.job_id) {
         attachJobStream(
           res.job_id,
           res.thread_id,
-          "YouTube lecture captions imported, timestamp-chunked, indexed, and mapped cleanly.",
+          "YouTube lecture imported and indexed cleanly.",
           "ingestion",
           true
         );
       }
     } catch (err) {
       setUploading(false);
-      setError(err instanceof ApiError ? err.message : "YouTube transcript import unavailable — try the fallback options below.");
-    }
-  };
-
-  const handleImportFallbackTranscript = async () => {
-    if (!fallbackText.trim() && !captionFile) {
-      setError("Paste lecture transcript text or choose a .SRT/.VTT file.");
-      return;
-    }
-    setError(null);
-    setNotice(null);
-    setUploading(true);
-    try {
-      let res;
-      if (captionFile) {
-        res = await api.uploadCaptionFile({
-          file: captionFile,
-          title: fallbackTitle.trim() || captionFile.name,
-          subjectId: subjectId || undefined,
-          syllabusId: selectedSyllabusId,
-          sourceUrl: ytUrl.trim() || undefined,
-          languageCode: ytLang || "en",
-        });
-      } else {
-        res = await api.importTranscriptText({
-          title: fallbackTitle.trim() || "Lecture Transcript",
-          raw_text: fallbackText.trim(),
-          subject_id: subjectId || undefined,
-          syllabus_id: selectedSyllabusId,
-          source_url: ytUrl.trim() || undefined,
-          language_code: ytLang || "en",
-          daily_hours: dailyHours,
-          background: false,
-        });
-      }
-      setUploading(false);
-      setFallbackText("");
-      setCaptionFile(null);
-      if (res.status === "waiting_hitl") {
-        setNotice("Potential duplicate transcript detected — please confirm below.");
-      } else {
-        setNotice("Lecture transcript imported, indexed, and mapped.");
-      }
-      void loadData();
-    } catch (err) {
-      setUploading(false);
-      setError(err instanceof ApiError ? err.message : "Transcript fallback import failed.");
+      setError(err instanceof ApiError ? err.message : "Could not import YouTube lecture captions.");
     }
   };
 
@@ -420,38 +343,12 @@ export default function MaterialsPage() {
     <div className="space-y-6">
       <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
         <div>
-          <h1 className="text-2xl font-bold text-slate-900">Material Library &amp; Hybrid OCR</h1>
+          <h1 className="text-2xl font-bold text-slate-900">Material Library</h1>
           <p className="mt-1 text-sm text-slate-500">
-            Ingest documents, multi-page handwritten notes, or permitted YouTube lecture transcripts.
+            Upload and manage your study materials.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 self-start">
-          <button
-            type="button"
-            disabled={reindexing || docs.length === 0}
-            onClick={async () => {
-              setReindexing(true);
-              setError(null);
-              setNotice(null);
-              try {
-                const res = await api.reindexDocuments();
-                setNotice(
-                  `Reprocessed & normalized ${res.reindexed_count} material(s)${
-                    res.skipped_count ? ` (${res.skipped_count} skipped)` : ""
-                  }.`
-                );
-                await loadData();
-              } catch (err) {
-                setError(err instanceof ApiError ? err.message : "Could not reprocess materials.");
-              } finally {
-                setReindexing(false);
-              }
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${reindexing ? "animate-spin" : ""}`} />
-            {reindexing ? "Reprocessing..." : "Reprocess / Normalize All"}
-          </button>
           <button
             onClick={() => void loadData()}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
@@ -548,40 +445,26 @@ export default function MaterialsPage() {
         </div>
 
         {/* Shared Target Subject selector */}
-        <div className="mb-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700">Target Subject (optional)</label>
-            <select
-              value={subjectId}
-              onChange={(e) => setSubjectId(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
-            >
-              <option value="">Auto-detect dynamically via BGE + DistilBERT</option>
-              {subjects.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.code} — {s.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-semibold text-slate-700">Daily Study Hours (for Auto-Plan)</label>
-            <input
-              type="number"
-              min={0.5}
-              max={16}
-              step={0.5}
-              value={dailyHours}
-              onChange={(e) => setDailyHours(Number(e.target.value))}
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-            />
-          </div>
+        <div className="mb-4 max-w-md">
+          <label className="mb-1 block text-xs font-semibold text-slate-700">Target Subject (optional)</label>
+          <select
+            value={subjectId}
+            onChange={(e) => setSubjectId(e.target.value)}
+            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
+          >
+            <option value="">Automatically detect subject</option>
+            {subjects.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.code} — {s.name}
+              </option>
+            ))}
+          </select>
         </div>
 
         {/* TAB 1: UPLOAD DOCUMENTS */}
         {activeTab === "documents" && (
-          <form onSubmit={handleUpload} className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="flex flex-col justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-5 text-center">
+          <form onSubmit={handleUpload} className="space-y-4">
+            <div className="flex flex-col justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 p-6 text-center">
               <FileUp className="mx-auto h-8 w-8 text-indigo-500" />
               <label className="mt-2 cursor-pointer text-sm font-semibold text-indigo-600 hover:underline">
                 <span>{file ? file.name : "Choose study material file"}</span>
@@ -595,70 +478,14 @@ export default function MaterialsPage() {
               </label>
               <p className="mt-1 text-xs text-slate-500">PDF, PPTX, DOCX, TXT, PNG/JPG (max 50 MB)</p>
             </div>
-
-            <div className="flex flex-col justify-between space-y-3">
-              <div className="space-y-2.5 text-xs text-slate-700">
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={preferHandwritten}
-                    onChange={(e) => setPreferHandwritten(e.target.checked)}
-                    className="rounded border-slate-300 text-indigo-600"
-                  />
-                  Handwritten OCR (TrOCR / Optimized CPU)
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  <div>
-                    <label className="mb-0.5 block text-[11px] font-semibold text-slate-600">OCR Speed/Mode</label>
-                    <select
-                      value={ocrMode}
-                      onChange={(e) => setOcrMode(e.target.value as "fast" | "accurate")}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
-                    >
-                      <option value="fast">Fast Mode (CPU Optimized)</option>
-                      <option value="accurate">Accurate Mode (TrOCR Rescue)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="mb-0.5 block text-[11px] font-semibold text-slate-600">PDF Start Page</label>
-                    <input
-                      type="number"
-                      min={1}
-                      value={pageStart}
-                      onChange={(e) => setPageStart(e.target.value)}
-                      placeholder="1"
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-0.5 block text-[11px] font-semibold text-slate-600">PDF End Page</label>
-                    <input
-                      type="number"
-                      min={1}
-                      value={pageEnd}
-                      onChange={(e) => setPageEnd(e.target.value)}
-                      placeholder="All"
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs"
-                    />
-                  </div>
-                </div>
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={autoQuiz}
-                    onChange={(e) => setAutoQuiz(e.target.checked)}
-                    className="rounded border-slate-300 text-indigo-600"
-                  />
-                  Auto-generate diagnostic quiz
-                </label>
-              </div>
+            <div className="flex justify-end">
               <button
                 type="submit"
                 disabled={uploading || !file}
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
               >
-                {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
-                {uploading ? "Processing in Background..." : "Ingest & Run 5-Agent Pipeline"}
+                {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileUp className="h-4 w-4" />}
+                {uploading ? "Uploading..." : "Upload Material"}
               </button>
             </div>
           </form>
@@ -666,8 +493,8 @@ export default function MaterialsPage() {
 
         {/* TAB 2: HANDWRITTEN NOTES */}
         {activeTab === "handwritten" && (
-          <form onSubmit={handleHandwrittenUpload} className="grid grid-cols-1 gap-4 md:grid-cols-2">
-            <div className="flex flex-col justify-center rounded-xl border-2 border-dashed border-indigo-300 bg-indigo-50/40 p-5 text-center">
+          <form onSubmit={handleHandwrittenUpload} className="space-y-4">
+            <div className="flex flex-col justify-center rounded-xl border-2 border-dashed border-indigo-300 bg-indigo-50/40 p-6 text-center">
               <PenTool className="mx-auto h-8 w-8 text-indigo-600" />
               <label className="mt-2 cursor-pointer text-sm font-semibold text-indigo-700 hover:underline">
                 <span>
@@ -685,7 +512,7 @@ export default function MaterialsPage() {
                 />
               </label>
               <p className="mt-1 text-xs text-slate-500">
-                Runs shadow flattening, deskewing, reading-order line segmentation &amp; TrOCR; opens editable preview afterward.
+                Upload notebook images or scanned handwritten PDFs. You can review or edit extracted text once ready.
               </p>
               {hwFiles.length > 0 && (
                 <div className="mt-2 flex flex-wrap justify-center gap-1">
@@ -697,59 +524,14 @@ export default function MaterialsPage() {
                 </div>
               )}
             </div>
-            <div className="flex flex-col justify-between space-y-3">
-              <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">Notebook Set Title (optional)</label>
-                <input
-                  type="text"
-                  value={hwTitle}
-                  onChange={(e) => setHwTitle(e.target.value)}
-                  placeholder="e.g., Unit 2 Reconnaissance Handwritten Notes"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-              </div>
-              <div className="grid grid-cols-3 gap-2">
-                <div>
-                  <label className="mb-0.5 block text-[11px] font-semibold text-slate-600">OCR Mode</label>
-                  <select
-                    value={ocrMode}
-                    onChange={(e) => setOcrMode(e.target.value as "fast" | "accurate")}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
-                  >
-                    <option value="fast">Fast Mode (Recommended)</option>
-                    <option value="accurate">Accurate (TrOCR Rescue)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-0.5 block text-[11px] font-semibold text-slate-600">PDF Start Page</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={pageStart}
-                    onChange={(e) => setPageStart(e.target.value)}
-                    placeholder="1"
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="mb-0.5 block text-[11px] font-semibold text-slate-600">PDF End Page</label>
-                  <input
-                    type="number"
-                    min={1}
-                    value={pageEnd}
-                    onChange={(e) => setPageEnd(e.target.value)}
-                    placeholder="All"
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs"
-                  />
-                </div>
-              </div>
+            <div className="flex justify-end">
               <button
                 type="submit"
                 disabled={uploading || hwFiles.length === 0}
-                className="flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
               >
                 {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <PenTool className="h-4 w-4" />}
-                {uploading ? "Running Handwritten OCR..." : "Extract Handwritten Notes & Review"}
+                {uploading ? "Uploading Notes..." : "Upload Handwritten Notes"}
               </button>
             </div>
           </form>
@@ -806,7 +588,7 @@ export default function MaterialsPage() {
                         onClick={() => void handleImportYouTube()}
                         className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
                       >
-                        <Youtube className="h-3.5 w-3.5" /> Import Permitted Captions
+                        <Youtube className="h-3.5 w-3.5" /> Import Lecture
                       </button>
                     </div>
                   )}
@@ -818,45 +600,6 @@ export default function MaterialsPage() {
                 )}
               </div>
             )}
-
-            {/* Compliant Fallback: Upload .SRT/.VTT or Paste Authorized Transcript */}
-            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-              <p className="mb-2 text-xs font-bold text-slate-700">
-                Fallback / Authorized Transcript Import (.SRT, .VTT, or Pasted Lecture Transcript)
-              </p>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <input
-                  type="text"
-                  value={fallbackTitle}
-                  onChange={(e) => setFallbackTitle(e.target.value)}
-                  placeholder="Lecture title"
-                  className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs"
-                />
-                <input
-                  type="file"
-                  accept=".srt,.vtt,.txt"
-                  onChange={(e) => setCaptionFile(e.target.files?.[0] ?? null)}
-                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs"
-                />
-              </div>
-              <textarea
-                rows={3}
-                value={fallbackText}
-                onChange={(e) => setFallbackText(e.target.value)}
-                placeholder="Optional: paste lecture transcript or [MM:SS] timestamped notes here..."
-                className="mt-2.5 w-full rounded-lg border border-slate-300 bg-white p-2.5 text-xs"
-              />
-              <div className="mt-2.5 flex justify-end">
-                <button
-                  type="button"
-                  disabled={uploading || (!fallbackText.trim() && !captionFile)}
-                  onClick={() => void handleImportFallbackTranscript()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-                >
-                  Import Transcript &amp; Index
-                </button>
-              </div>
-            </div>
           </div>
         )}
 
