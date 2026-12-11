@@ -101,6 +101,16 @@ export const api = {
     }),
   logout: () => request<{ status: string }>("/api/v1/auth/logout", { method: "POST" }),
   me: () => request<UserProfile>("/api/v1/auth/me"),
+  updateProfile: (payload: { full_name: string; email: string }) =>
+    request<UserProfile>("/api/v1/auth/me", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  changePassword: (payload: { current_password: string; new_password: string; confirm_password: string }) =>
+    request<{ status: string; sessions_revoked: boolean; detail: string }>("/api/v1/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   // Subjects & Syllabi
   listSubjects: (includeArchived = false) =>

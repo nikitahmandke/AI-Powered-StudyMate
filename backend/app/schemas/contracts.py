@@ -112,6 +112,36 @@ class UserProfileResponse(BaseModel):
     created_at: datetime
 
 
+class UserProfileUpdateRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=150)
+    email: str = Field(min_length=5, max_length=255, pattern=_EMAIL_RE_DESC)
+
+    @field_validator("email")
+    @classmethod
+    def _norm_email(cls, v: str) -> str:
+        return v.strip().lower()
+
+    @field_validator("full_name")
+    @classmethod
+    def _clean_name(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 2:
+            raise ValueError("full_name must contain at least 2 non-whitespace characters.")
+        return s
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=64)
+    new_password: str = Field(min_length=8, max_length=64)
+    confirm_password: str = Field(min_length=8, max_length=64)
+
+
+class ChangePasswordResponse(BaseModel):
+    status: str = "password_changed"
+    sessions_revoked: bool = True
+    detail: str
+
+
 class AuthTokenResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"

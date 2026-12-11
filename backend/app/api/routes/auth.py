@@ -20,10 +20,13 @@ from app.db.models import BackgroundJob, RevokedToken, User
 from app.db.session import get_db
 from app.schemas.contracts import (
     AuthTokenResponse,
+    ChangePasswordRequest,
+    ChangePasswordResponse,
     SSETicketRequest,
     SSETicketResponse,
     UserLoginRequest,
     UserProfileResponse,
+    UserProfileUpdateRequest,
     UserRegisterRequest,
 )
 
@@ -32,7 +35,11 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 def _issue_token_response(user: User) -> AuthTokenResponse:
     settings = get_settings()
-    token, _jti, _exp = create_access_token(user_id=user.id, email=user.email)
+    token, _jti, _exp = create_access_token(
+        user_id=user.id,
+        email=user.email,
+        token_version=int(getattr(user, "token_version", 0) or 0),
+    )
     return AuthTokenResponse(
         access_token=token,
         expires_in_seconds=settings.access_token_expire_minutes * 60,
@@ -100,6 +107,77 @@ def logout_user(
 @router.get("/me", response_model=UserProfileResponse, summary="Return authenticated user profile")
 def get_me(current_user: User = Depends(get_current_user)) -> UserProfileResponse:
     return UserProfileResponse.model_validate(current_user)
+
+
+@router.patch(
+    "/me",
+    response_model=UserProfileResponse,
+    dependencies=[Depends(rate_limit_dependency("auth", 30))],
+    summary="Update authenticated user's full name and email",
+)
+def update_me(
+    payload: UserProfileUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserProfileResponse:
+    conflict = db.query(User).filter(User.email == payload.email, User.id != current_user.id).first()
+    if conflict is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        )
+    current_user.full_name = payload.full_name
+    current_user.email = payload.email
+    db.commit()
+    db.refresh(current_user)
+    return UserProfileResponse.model_validate(current_user)
+
+
+@router.post(
+    "/change-password",
+    response_model=ChangePasswordResponse,
+    dependencies=[Depends(rate_limit_dependency("auth", 30))],
+    summary="Verify current password, update bcrypt hash, and revoke existing sessions",
+)
+def change_password(
+    payload: ChangePasswordRequest,
+    auth_ctx: tuple[User, dict] = Depends(get_auth_context),
+    db: Session = Depends(get_db),
+) -> ChangePasswordResponse:
+    user, claims = auth_ctx
+    if not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Current password is incorrect.",
+        )
+    if payload.new_password != payload.confirm_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="New password and confirm password do not match.",
+        )
+    if payload.new_password == payload.current_password:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="New password must be different from your current password.",
+        )
+    try:
+        user.password_hash = hash_password(payload.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
+    jti = str(claims["jti"])
+    if db.get(RevokedToken, jti) is None:
+        exp_ts = int(claims.get("exp", 0))
+        exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc) if exp_ts else datetime.now(timezone.utc)
+        db.add(RevokedToken(jti=jti, user_id=user.id, expires_at=exp_dt))
+    db.commit()
+
+    return ChangePasswordResponse(
+        status="password_changed",
+        sessions_revoked=True,
+        detail="Password changed successfully. Existing sessions have been revoked; please sign in again.",
+    )
 
 
 @router.post(

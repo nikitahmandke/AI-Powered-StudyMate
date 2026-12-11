@@ -62,6 +62,7 @@ def ensure_schema_migrations(target_engine: Engine | None = None) -> None:
         ("subjects", "daily_hours_pref", "FLOAT"),
         ("subjects", "notes", "TEXT"),
         ("subjects", "is_archived", "BOOLEAN DEFAULT 0"),
+        ("users", "token_version", "INTEGER NOT NULL DEFAULT 0"),
     ]
     with eng.begin() as conn:
         for table_name, col_name, col_def in migrations:

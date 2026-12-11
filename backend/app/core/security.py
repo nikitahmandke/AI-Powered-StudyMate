@@ -43,8 +43,9 @@ def create_access_token(
     user_id: str,
     email: str,
     expires_minutes: int | None = None,
+    token_version: int = 0,
 ) -> tuple[str, str, datetime]:
-    """Create HS256 JWT carrying sub, email, scope='access', jti, iat, and exp."""
+    """Create HS256 JWT carrying sub, email, scope='access', tv, jti, iat, and exp."""
     settings = get_settings()
     now = datetime.now(timezone.utc)
     ttl = expires_minutes if expires_minutes is not None else settings.access_token_expire_minutes
@@ -54,6 +55,7 @@ def create_access_token(
         "sub": user_id,
         "email": email,
         "scope": "access",
+        "tv": int(token_version),
         "jti": jti,
         "iat": int(now.timestamp()),
         "exp": int(exp.timestamp()),
@@ -132,6 +134,12 @@ def _resolve_user_from_token(token: str, db: Session, expected_scope: str = "acc
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authenticated user no longer exists.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    if int(payload.get("tv", 0)) < int(getattr(user, "token_version", 0) or 0):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session has been revoked due to password change.",
             headers={"WWW-Authenticate": "Bearer"},
         )
     return user, payload
