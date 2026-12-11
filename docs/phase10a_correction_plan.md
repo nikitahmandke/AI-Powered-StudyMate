@@ -1,0 +1,65 @@
+# StudyMate Phase 10A — Mandatory Initial Audit & Sequential Correction Plan
+
+**Date:** 2026-12-10  
+**Scope:** Batches 1–9 Functional Correction, AI Quality Improvement & Student Experience Refinement (Phase 11 & audio/video explicitly excluded).  
+**Backup Location:** `D:\StudyMateData\backups\pre_phase10a_backup\` (`studymate.db`, `langgraph_checkpoints.db`, `chroma/`, `best_models_manifest.json`, `before_snapshot.json`).
+
+---
+
+## 1. Confirmed Issues & Shared Root Causes (From Live Inspection)
+
+Inspection of live user data (`nikitamandke@gmail.com` / `1f67c686-38fd-4c11-9cac-a5a9eba56509`), uploaded files (`EH Syllabus.docx`, `Unit_1_EH (1).pptx`, `Unit 1.1 EH.docx`, `Unit_2_EH (1).pptx`), SQLite tables, and backend/frontend code revealed **four shared upstream root causes**:
+
+### Root Cause 1 — Noisy PPTX/DOCX Extraction, Dropped Tables/Diagrams, and Truncated Context (`Batch 1`)
+- **`Unit_1_EH (1).pptx` (34 slides, 22 embedded images) & `Unit_2_EH (1).pptx` (22 slides, 11 embedded images):**
+  - Every content slide (Slides 2–33 in Unit 1; Slides 2–21 in Unit 2) repeats a ~360-character left-sidebar navigation box (`1.1 Cybercrime\n1.2 Categories...\n1.5 Worms Versus Viruses...` / `2.1 Footprinting...`) as the **first shape** (`shape 0`).
+  - `extract_pptx_units` concatenates shapes without removing recurring slide-navigation chrome, placing that ~360-char TOC prefix at the start of every chunk (`chunk_index` 1..32 in `Unit_1_EH`).
+  - `rag_service.py` then slices `safe_txt[:420]`, leaving only ~60 chars for the actual slide body—making Slides 18, 19, 20, and 21 look nearly identical (`1.1 Cybercrime... 1.5 Worms Versus Viruses...`) when retrieved or passed to `flan-t5-small`!
+  - `extract_pptx_units` completely **ignores PPTX table shapes (`shape.has_table`)** and **grouped shapes**, dropping all structured table content on Unit 1 Slide 16 and Unit 2 Slides 4, 6, 9, 11, 13–15, 19–20.
+  - `extract_pptx_units` only runs Tesseract OCR if `len(joined) < 20`: it OCRs decorative cover graphics on Slide 1 (producing `ocr_avg_confidence=28.2`, garbage tokens `'ne) : A eT Oe H...'` that drop DistilBERT confidence to `0.1867`), while **skipping OCR on embedded educational diagrams** on content slides that already have a title/heading!
+  - `ingest_document` classifies using `chunks[:3]`, starting with Slide 1 OCR noise instead of clean content chunks.
+
+### Root Cause 2 — Destructive Flat Syllabus Parsing & Uncached Per-Visit BGE Mapping (`Batch 2`)
+- **`EH Syllabus.docx` (152 paragraphs + 1 CO-PO table):**
+  - Paragraphs `P[0]..P[22]` contain template header (`FF No. : 654`), Prerequisites, Course Objectives, and Course Outcomes.
+  - Paragraphs `P[24]..P[33]` contain the **5 true Units**, with inline comma-separated topics on the same line after `Unit-I ... (6 Hours)\t(6 Hours) ...`, `Unit II: ...`, `Unit III: ...`, `Unit IV: ...`, `Unit V: ...`.
+  - `UNIT_PATTERN` in `syllabus_service.py` captured everything after the unit number into `unit_title`, emitting **0 topics for Units I, II, and III**, `5` topics for Unit IV (`Wireless Security: ...` on `P[31]`), and **161 fragmented comma/semicolon topics** under Unit V (absorbing `Software Required`, `Tutorials`, `Course Project`, `Seminar Topics`, `Home Assignments`, `Text Books`, `Reference Books`, and `MOOCs` lines `P[35]..P[151]`, including tokens like `"Edition"` and `"Nmap"`), plus `19` admin/objective fragments assigned to default `Unit 1` — **185 topics total**, and falsely inflating Unit I+II coverage to **`61.89%`** (`50 covered, 129 partial, 6 missing`).
+  - `GET /api/subjects/{id}/coverage` synchronously recomputes `map_syllabus_coverage` (`embed_texts` on CPU for all 185 topics + 185 Chroma queries) **on every page load**, causing UI hangs on `"Matching materials via BGE-small..."`.
+  - Schema lacks hierarchy (`parent_topic_id`, `node_level`, `order_index`, `mapping_evidence_json`) and syllabus `raw_text` / cache dirtiness metadata.
+
+### Root Cause 3 — Faulty RAG Verification & Small-Context QA Prompting (`Batch 3`)
+- `"What is CIA triad?"` -> returned **`"Viruses"`**, marked **abstained=false** with **4 verified citations** (`Slide 19`, etc., `max_dense=0.694`).
+  - Root causes: (1) Sidebar TOC truncation in `context_blocks` (`[:420]`), (2) `_verify_claim_support("Viruses", chunk)` checking `overlap >= 0.25` (1/1 = `1.0` matches `"1.5 Worms Versus Viruses"` in the sidebar!), (3) absence of **question-subject relevance check** against retrieved chunks & answer completeness check, (4) `flan-t5-small` (77M) `rag_qa` LoRA trained for short phrase span extraction rather than structured educational explanations across multi-slide concepts (CIA Triad spans Slides 19–21).
+
+### Root Cause 4 — Downstream Domino Effects in Planner, Quizzes, Revision & Dashboard (`Batches 4–8`)
+- **Planner (`Batch 4`):** Receives 185 noisy leaf fragments; schedules 185 undifferentiated `"quiz"` tasks; ignores missing-material status; deactivates prior plans discarding completed progress history on replan; lacks subject filter, daily/weekly grouping, and insufficient-time warnings.
+- **Quizzes (`Batch 5`):** Exposes `correct_answer` before submit; poor chunks cause nonsensical MCQs (`"ide ide"`, TOC strings as answer options); lacks Unit/Topic/Subtopic scoping, question types (`short_answer`, `descriptive`, `conceptual`, `comparison`, `application`), quality validation gate, and semantic/partial-credit descriptive grading.
+- **Flashcards -> Smart Revision (`Batch 6`):** Only generates raw truncated sentences (`"Explain the core concept of 'Uploaded Study Material'..."`). Needs full `Subject -> Unit -> Topic -> Subtopic` selector and 5 grounded modes (Key Concepts/Keywords, Concept Summary, Validated Visual Revision with Mermaid diagrams/tables, Grounded Flashcards with Known/Needs Revision SM-2 persistence, Quick Revision Sheet) strictly separated from quiz mastery.
+- **Navigation & Dashboard (`Batches 7–8`):** Exposes ML telemetry (`Agent Activity`, `Model Performance`, cosine/ROC-AUC) alongside student tools instead of placing research views inside a collapsed `Advanced / Research` accordion and making the Dashboard genuinely student-centric.
+
+---
+
+## 2. Database Migration Plan (Safe & Reversible)
+
+Add columns cleanly via idempotent startup migration helper + matching SQLAlchemy model fields (and Alembic revision):
+1. **`syllabi`**: `raw_text TEXT` (nullable), `coverage_dirty BOOLEAN DEFAULT 0`, `coverage_cached_at DATETIME` (nullable).
+2. **`syllabus_topics`**: `parent_topic_id VARCHAR(36)` (nullable, FK self), `node_level VARCHAR(16) DEFAULT 'topic'`, `order_index INTEGER DEFAULT 0`, `mapping_evidence_json TEXT` (nullable), `study_hours_est FLOAT DEFAULT 1.0`.
+3. **`revision_artifacts`** (new table for Batch 6 persistence): `id`, `user_id`, `subject_id`, `topic_id`, `mode` (`keywords|summary|visual|flashcards|cheatsheet`), `title`, `content_json` (`TEXT`), `citations_json` (`TEXT`), `created_at`.
+4. **`flashcard_reviews`** (new table for Batch 6 SM-2 without overwriting quiz `TopicMastery`): `id`, `user_id`, `topic_id`, `card_key`, `confidence_label` (`known|needs_revision`), `ease_factor`, `interval_days`, `repetitions`, `next_review_at`, `reviewed_at`.
+5. Preserve all existing `users`, `subjects`, `documents`, `quizzes`, `quiz_attempts`, and migrate existing flat EH syllabus via a dedicated idempotent re-parse/migration routine when refreshing or editing.
+
+---
+
+## 3. Sequential Execution Plan, Affected Files & Acceptance Criteria
+
+| Batch | Target Modules / Files | Core Deliverables | Verification / Acceptance Criteria |
+|---|---|---|---|
+| **1** | `doc_processor.py`, `text_chunker.py`, `ingestion_pipeline.py`, `documents.py` | PPTX boilerplate sidebar/footer removal, table + group + speaker-notes extraction, content-slide diagram OCR vs cover-noise filtering, structure-preserving chunker (`Slide Title:` header), safe user document reindexing script & API (`POST /documents/reindex`) | Slides 19–21 of `Unit_1_EH` cleanly contain CIA Triad A/B/C text without `1.5 Worms Versus Viruses` sidebar prefix; tables in Unit 1 & 2 extracted; `classification_confidence` improved; existing Nikita docs reindexed cleanly. |
+| **2** | `models.py`, `session.py`, `contracts.py`, `syllabus_service.py`, `subjects.py`, `SyllabusPage.tsx` | Hierarchical parser (`Unit -> Main Topic -> Subtopic`), admin/book/assignment section filtering, multi-signal coverage mapping + acronym expansion + multi-chunk evidence + parent/leaf aggregation without double-counting, DB-cached `GET /coverage` + `/coverage/refresh`, interactive edit/merge/rename preview UI & collapsible Unit tree | `EH Syllabus.docx` parses into 5 real Units + ~35–55 clean Topics/Subtopics (zero `"Edition"`/`"FF No."` noise); Units III–V show Missing / very low coverage; Units I–II show accurate slide/docx evidence; page loads instantly without hanging on `"Matching materials..."`. |
+| **3** | `rag_service.py`, `rag.py`, `RagChatPage.tsx` | Query/acronym normalization, multi-slide candidate gathering, strict question-to-evidence & claim-support grounding gates, structured educational answer formatting (definitions, bullets, steps, comparisons) + `flan-t5-small` capability benchmark on real EH Qs; UI renamed **AI Study Assistant** with Markdown, suggested Qs, copy button, collapsed technical stats | `"What is CIA triad?"` gives accurate multi-part Confidentiality/Integrity/Availability answer citing Slides 19–21; `"Explain Confidentiality, Integrity and Availability"`, `"Cyber Kill Chain"`, `"OSINT"`, `"Active vs Passive Recon"` produce accurate grounded answers; out-of-scope Qs abstain cleanly. |
+| **4** | `planner_service.py`, `planner.py`, `PlannerPage.tsx` | Plan over hierarchical Main Topics + Subtopics grouped into realistic sessions; respect `daily_hours`, exam dates, missing-material flags; balance `Learn`/`Revise`/`Practice`/`Assess`; preserve completed tasks on replan; time-budget sufficiency warning; Daily/Weekly & Unit-wise UI | Active plan groups EH topics into realistic 30–60 min sessions (not 185 identical 30m quizzes); Units III–V flagged Missing Material; completed tasks retained after replan; total required vs available hours warning displayed. |
+| **5** | `quiz_service.py`, `progress_service.py`, `quizzes.py`, `contracts.py`, `QuizzesPage.tsx` | Unit/Topic/Subtopic scoped generation for MCQ, Short-Answer, Descriptive, Conceptual, Comparison, Application; validation gate rejecting malformed/duplicated/TOC Qs; hide answers before submit; semantic/concept descriptive grading with partial credit & explanations | Every generated EH question & option is clean, answerable from notes, non-duplicate, with 4 plausible options; valid paraphrased descriptive answers receive fair partial/full credit & cited feedback. |
+| **6** | New `revision_service.py`, `revision.py`, `SmartRevision.tsx` (replacing `FlashcardsPage.tsx`), `mermaid` | `Subject -> Unit -> Topic -> Subtopic` selector; 5 grounded tabs: Keywords, Concept Summary, Validated Visual Revision (Mermaid flowcharts/concept maps/comparison tables), Active-Recall Flashcards (SM-2 Known/Needs Revision), Quick Revision Sheet; persistent storage & Planner/Progress integration without inflating quiz mastery | Cyber Kill Chain -> flowchart; CIA Triad -> concept map; Active vs Passive Recon -> comparison table; zero hardcoded domain strings; cards persist across reload. |
+| **7** | `progress_service.py`, `graph.py`, `nodes.py`, `ProgressPage.tsx`, `AgentsPage.tsx` | Audit 3-metric separation, verify Smart Revision -> Planner feedback without touching quiz mastery, verify complete 7-step E2E LangGraph loop (`Upload -> Org -> Syllabus -> Plan -> Quiz -> Progress -> Replan`), confirm live progress charts show real user DB history | Uploading notes leaves mastery `not_assessed`; completing tasks updates `study_completion_pct` only; failing quiz marks topic `weak` & triggers planner replan; LangGraph trace recorded cleanly. |
+| **8** | `Layout.tsx`, `DashboardPage.tsx`, `ModelsPage.tsx`, `AgentsPage.tsx` | 8 main student sidebar routes + collapsed-by-default `Advanced / Research` group (`Agent Activity`, `Model Performance`); student-centric Dashboard (exams, today's tasks, separated progress, weak topics, missing materials, quick actions, zero raw ML telemetry); honest benchmark labeling in `ModelsPage` | Clean student UX with `AI Study Assistant` and `Smart Revision`; `Agent Activity` & `Model Performance` tucked under collapsed `Advanced / Research`; zero `ROC-AUC`/`cosine` clutter on main student dashboard. |
+| **9** | `backend/tests/test_phase10a_regression.py`, `docs/phase10a_correction_report.md`, `docs/PROGRESS.md` | Verified EH Q&A evaluation suite + unseen 2nd subject generalization test; full 26+ regression test run; live Playwright browser E2E + screenshots across all pages; complete Correction Report & `PROGRESS.md` update | All 26+ automated & new regression tests passing with real checkpoints; Playwright screenshots before vs after; full issue status matrix documented. |

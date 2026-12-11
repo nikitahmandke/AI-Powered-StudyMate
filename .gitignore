@@ -1,0 +1,74 @@
+# Python & Virtual Environment
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment & Credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.secret
+*.token
+
+# Local Databases, User Uploads, Transcripts & Vector Stores
+/data/
+/backups/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+*.chroma*
+
+# Large Model Checkpoints, Datasets, Media & Caches
+/ml_data/
+/ml_cache/
+/artifacts/
+/checkpoints/
+/datasets/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+*.gguf
+*.zip
+*.tar.gz
+*.7z
+*.mp3
+*.wav
+*.m4a
+*.mp4
+*.mkv
+*.avi
+
+# Logs & Temporary Files
+/logs/
+/tmp/
+/temp/
+*.log
+*.bak
+*.bak*
+
+# Frontend Dependencies & Build Artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/*.tsbuildinfo
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

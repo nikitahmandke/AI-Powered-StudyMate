@@ -1,0 +1,40 @@
+{
+  "selected_models": {
+    "A_ocr_handwritten": {
+      "choice": "pretrained_microsoft/trocr-small-handwritten",
+      "checkpoint": "microsoft/trocr-small-handwritten",
+      "note": "Combined with RapidOCR DBNet+SVTR for ruled-notebook line segmentation and Tesseract for printed text."
+    },
+    "B_classifier": {
+      "choice": "module_b_distilbert_full_eval",
+      "checkpoint": "<ML_DATA_ROOT>/checkpoints/module_b_distilbert_full_v1"
+    },
+    "CDH_embeddings": {
+      "choice": "module_cdh_bge_full_eval",
+      "checkpoint": "<ML_DATA_ROOT>/checkpoints/module_cdh_bge_lora_full_v1",
+      "task_c_tau": 0.736
+    },
+    "E_planner": {
+      "choice": "xgb_planner_full_synthetic",
+      "checkpoint": "<ML_DATA_ROOT>/checkpoints/module_e_planner_full_v1/xgb_planner.json"
+    },
+    "F_quiz_gen": {
+      "choice": "module_fh_quiz_gen_full_eval",
+      "checkpoint": "<ML_DATA_ROOT>/checkpoints/flant5_small_quiz_gen_full_v1"
+    },
+    "H_rag_qa": {
+      "choice": "module_fh_rag_qa_full_eval",
+      "checkpoint": "<ML_DATA_ROOT>/checkpoints/flant5_small_rag_qa_full_v1"
+    },
+    "G_progress_tracking": {
+      "stage1_xgb": {
+        "checkpoint": "<ML_DATA_ROOT>/checkpoints/module_g_progress_full_v1/xgb_progress.json"
+      },
+      "stage2_grudkt_pilot": {
+        "checkpoint": "<ML_DATA_ROOT>/checkpoints/module_g_grudkt_oulad_pilot_v1/gru_dkt.pt"
+      },
+      "recommended_default": "stage1_xgb"
+    }
+  },
+  "instructions": "Replace <ML_DATA_ROOT> with your configured ML_DATA_ROOT path and save as <ML_DATA_ROOT>/checkpoints/best_models_manifest.json."
+}

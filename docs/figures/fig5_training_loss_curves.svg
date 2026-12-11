@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="540" viewBox="0 0 820 540" font-family="Segoe UI, Arial, sans-serif">
+<rect width="820" height="540" fill="#ffffff" rx="8"/>
+<text x="24" y="28" font-size="16" font-weight="700" fill="#0f172a">Fine-Tuned Model Training & Validation Loss Curves</text>
+<text x="24" y="46" font-size="11" fill="#475569">Indigo = Train Loss | Teal = Validation Loss (from D:\StudyMateData\logs CSVs)</text>
+<rect x="20" y="62" width="390" height="220" fill="#f8fafc" stroke="#e2e8f0" rx="6"/>
+<text x="34" y="84" font-size="12" font-weight="700" fill="#1e293b">DistilBERT Classifier (Module B)</text>
+<line x1="65" y1="254" x2="395" y2="254" stroke="#94a3b8"/>
+<line x1="65" y1="98" x2="65" y2="254" stroke="#94a3b8"/>
+<text x="60" y="104" font-size="9.5" text-anchor="end" fill="#64748b">2.42</text>
+<text x="60" y="254" font-size="9.5" text-anchor="end" fill="#64748b">0.59</text>
+<polyline fill="none" stroke="#4f46e5" stroke-width="2.2" points="65.0,107.8 175.0,190.1 285.0,228.8 395.0,248.4"/>
+<polyline fill="none" stroke="#0d9488" stroke-width="2.2" points="65.0,159.7 175.0,213.0 285.0,233.8 395.0,247.1"/>
+<rect x="420" y="62" width="390" height="220" fill="#f8fafc" stroke="#e2e8f0" rx="6"/>
+<text x="434" y="84" font-size="12" font-weight="700" fill="#1e293b">BGE-small LoRA (Modules C/D/H)</text>
+<line x1="465" y1="254" x2="795" y2="254" stroke="#94a3b8"/>
+<line x1="465" y1="98" x2="465" y2="254" stroke="#94a3b8"/>
+<text x="460" y="104" font-size="9.5" text-anchor="end" fill="#64748b">0.32</text>
+<text x="460" y="254" font-size="9.5" text-anchor="end" fill="#64748b">0.04</text>
+<polyline fill="none" stroke="#4f46e5" stroke-width="2.2" points="465.0,106.5 630.0,120.6 795.0,129.9"/>
+<polyline fill="none" stroke="#0d9488" stroke-width="2.2" points="465.0,251.5 630.0,236.9 795.0,249.7"/>
+<rect x="20" y="297" width="390" height="220" fill="#f8fafc" stroke="#e2e8f0" rx="6"/>
+<text x="34" y="319" font-size="12" font-weight="700" fill="#1e293b">FLAN-T5 Quiz Gen (Module F)</text>
+<line x1="65" y1="489" x2="395" y2="489" stroke="#94a3b8"/>
+<line x1="65" y1="333" x2="65" y2="489" stroke="#94a3b8"/>
+<text x="60" y="339" font-size="9.5" text-anchor="end" fill="#64748b">1.41</text>
+<text x="60" y="489" font-size="9.5" text-anchor="end" fill="#64748b">0.42</text>
+<polyline fill="none" stroke="#4f46e5" stroke-width="2.2" points="65.0,343.6 230.0,387.3 395.0,392.7"/>
+<polyline fill="none" stroke="#0d9488" stroke-width="2.2" points="65.0,480.6 230.0,481.3 395.0,481.6"/>
+<rect x="420" y="297" width="390" height="220" fill="#f8fafc" stroke="#e2e8f0" rx="6"/>
+<text x="434" y="319" font-size="12" font-weight="700" fill="#1e293b">FLAN-T5 RAG QA (Module H)</text>
+<line x1="465" y1="489" x2="795" y2="489" stroke="#94a3b8"/>
+<line x1="465" y1="333" x2="465" y2="489" stroke="#94a3b8"/>
+<text x="460" y="339" font-size="9.5" text-anchor="end" fill="#64748b">0.90</text>
+<text x="460" y="489" font-size="9.5" text-anchor="end" fill="#64748b">0.46</text>
+<polyline fill="none" stroke="#4f46e5" stroke-width="2.2" points="465.0,348.0 630.0,430.8 795.0,442.8"/>
+<polyline fill="none" stroke="#0d9488" stroke-width="2.2" points="465.0,462.8 630.0,471.4 795.0,471.0"/>
+</svg>

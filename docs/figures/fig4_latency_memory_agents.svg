@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="440" viewBox="0 0 780 440" font-family="Segoe UI, Arial, sans-serif">
+<rect width="780" height="440" fill="#ffffff" rx="8"/>
+<text x="20" y="28" font-size="15" font-weight="700" fill="#0f172a">CPU Inference &amp; Multi-Agent Wall-Clock Latency Profile (ms)</text>
+<text x="20" y="47" font-size="11" fill="#475569">Measured on Intel i7-1355U CPU | Peak Eval Process RSS = 1208.1 MB</text>
+<text x="230" y="86" font-size="11" font-weight="600" text-anchor="end" fill="#1e293b">E: XGBoost Planner (batch)</text>
+<rect x="240" y="72" width="465" height="20" fill="#f1f5f9" rx="4"/>
+<rect x="240" y="72" width="3.0" height="20" fill="#4f46e5" rx="4"/>
+<text x="248.3" y="86" font-size="11" font-weight="600" fill="#0f172a">8.0 ms</text>
+<text x="230" y="124" font-size="11" font-weight="600" text-anchor="end" fill="#1e293b">G: XGBoost Progress (batch)</text>
+<rect x="240" y="110" width="465" height="20" fill="#f1f5f9" rx="4"/>
+<rect x="240" y="110" width="3.0" height="20" fill="#4f46e5" rx="4"/>
+<text x="249.0" y="124" font-size="11" font-weight="600" fill="#0f172a">24.4 ms</text>
+<text x="230" y="162" font-size="11" font-weight="600" text-anchor="end" fill="#1e293b">C/D/H: BGE Embed (per text)</text>
+<rect x="240" y="148" width="465" height="20" fill="#f1f5f9" rx="4"/>
+<rect x="240" y="148" width="3.0" height="20" fill="#4f46e5" rx="4"/>
+<text x="248.8" y="162" font-size="11" font-weight="600" fill="#0f172a">19.4 ms</text>
+<text x="230" y="200" font-size="11" font-weight="600" text-anchor="end" fill="#1e293b">B: DistilBERT Class (per doc)</text>
+<rect x="240" y="186" width="465" height="20" fill="#f1f5f9" rx="4"/>
+<rect x="240" y="186" width="6.9" height="20" fill="#4f46e5" rx="4"/>
+<text x="254.9" y="200" font-size="11" font-weight="600" fill="#0f172a">165.8 ms</text>
+<text x="230" y="238" font-size="11" font-weight="600" text-anchor="end" fill="#1e293b">H: FLAN-T5 RAG QA (per query)</text>
+<rect x="240" y="224" width="465" height="20" fill="#f1f5f9" rx="4"/>
+<rect x="240" y="224" width="13.0" height="20" fill="#4f46e5" rx="4"/>
+<text x="261.0" y="238" font-size="11" font-weight="600" fill="#0f172a">313.1 ms</text>
+<text x="230" y="276" font-size="11" font-weight="600" text-anchor="end" fill="#1e293b">A: TrOCR Handwritten (per line)</text>
+<rect x="240" y="262" width="465" height="20" fill="#f1f5f9" rx="4"/>
+<rect x="240" y="262" width="70.6" height="20" fill="#4f46e5" rx="4"/>
+<text x="318.6" y="276" font-size="11" font-weight="600" fill="#0f172a">1699.7 ms</text>
+<text x="230" y="314" font-size="11" font-weight="600" text-anchor="end" fill="#1e293b">Agent: SyllabusMapping</text>
+<rect x="240" y="300" width="465" height="20" fill="#f1f5f9" rx="4"/>
+<rect x="240" y="300" width="9.5" height="20" fill="#4f46e5" rx="4"/>
+<text x="257.5" y="314" font-size="11" font-weight="600" fill="#0f172a">229.0 ms</text>
+<text x="230" y="352" font-size="11" font-weight="600" text-anchor="end" fill="#1e293b">Agent: MaterialOrganization</text>
+<rect x="240" y="338" width="465" height="20" fill="#f1f5f9" rx="4"/>
+<rect x="240" y="338" width="22.5" height="20" fill="#4f46e5" rx="4"/>
+<text x="270.5" y="352" font-size="11" font-weight="600" fill="#0f172a">541.0 ms</text>
+<text x="230" y="390" font-size="11" font-weight="600" text-anchor="end" fill="#1e293b">F: Quiz Gen 2-Stage (per MCQ)</text>
+<rect x="240" y="376" width="465" height="20" fill="#f1f5f9" rx="4"/>
+<rect x="240" y="376" width="465.0" height="20" fill="#4f46e5" rx="4"/>
+<text x="713.0" y="390" font-size="11" font-weight="600" fill="#0f172a">11200.0 ms</text>
+</svg>

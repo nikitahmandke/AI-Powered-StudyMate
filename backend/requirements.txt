@@ -1,0 +1,59 @@
+# Core Backend & API
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+pydantic>=2.9.0,<3.0.0
+pydantic-settings>=2.6.0,<3.0.0
+python-multipart>=0.0.12,<1.0.0
+python-dotenv>=1.0.1,<2.0.0
+
+# Database & Migrations (SQLite default; PostgreSQL optional later)
+sqlalchemy>=2.0.35,<2.1.0
+alembic>=1.13.3,<2.0.0
+
+# Vector DB & Agent Orchestration
+chromadb>=0.5.20,<1.0.0
+langgraph>=0.2.50,<1.0.0
+langgraph-checkpoint-sqlite>=2.0.0,<3.0.0
+langchain-core>=0.3.20,<1.0.0
+
+# Security & Auth
+bcrypt>=4.2.0,<6.0.0
+PyJWT>=2.9.0,<3.0.0
+cryptography>=43.0.0,<47.0.0
+
+# Document Processing & OCR
+pymupdf>=1.24.10,<2.0.0
+python-pptx>=1.0.0,<2.0.0
+python-docx>=1.1.2,<2.0.0
+pillow>=10.4.0,<13.0.0
+opencv-python>=4.10.0,<6.0.0
+pytesseract>=0.3.13,<1.0.0
+rapidocr-onnxruntime>=1.2.3,<2.0.0
+
+# Phase 10B: Multimodal Lecture Extraction & Speech Recognition (CPU INT8)
+faster-whisper>=1.1.0,<2.0.0
+ctranslate2>=4.4.0,<5.0.0
+youtube-transcript-api>=0.6.2,<2.0.0
+imageio-ffmpeg>=0.5.1,<1.0.0
+
+# ML & Deep Learning (CPU-first local; GPU compatible on Colab/Kaggle)
+numpy>=1.26.4,<2.3.0
+pandas>=2.2.2,<3.1.0
+scipy>=1.13.1,<2.0.0
+scikit-learn>=1.5.2,<2.0.0
+xgboost>=2.1.1,<3.0.0
+torch>=2.4.0,<2.7.0
+transformers>=4.45.0,<5.0.0
+peft>=0.13.0,<1.0.0
+sentence-transformers>=3.2.0,<4.0.0
+datasets>=3.0.0,<4.0.0
+accelerate>=1.0.0,<2.0.0
+sentencepiece>=0.2.0,<1.0.0
+rank-bm25>=0.2.2,<1.0.0
+onnxruntime>=1.19.0,<2.0.0
+psutil>=6.0.0,<8.0.0
+pyyaml>=6.0.2,<7.0.0
+
+# Testing
+pytest>=8.3.0,<9.0.0
+httpx>=0.27.2,<1.0.0
