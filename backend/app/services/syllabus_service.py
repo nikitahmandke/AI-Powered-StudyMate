@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 import json
 from pathlib import Path
 import re
@@ -15,7 +16,9 @@ from sqlalchemy.orm import Session
 from app.db.chroma_client import StudyMateVectorStore
 from app.db.models import (
     DocumentChunk,
+    FlashcardReview,
     Quiz,
+    RevisionArtifact,
     StudyTask,
     Subject,
     Syllabus,
@@ -367,15 +370,47 @@ def _persist_parsed_specs(
                 )
 
 
-def create_syllabus_for_subject(
+def _norm_topic_key(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+
+
+def _match_existing_topic(
+    new_unit: int,
+    new_title: str,
+    old_pool: list[SyllabusTopic],
+    used_ids: set[str],
+) -> SyllabusTopic | None:
+    """Match a newly parsed topic to an existing topic to preserve stable IDs, mastery, and completion."""
+    nk = _norm_topic_key(new_title)
+    if not nk:
+        return None
+    best: SyllabusTopic | None = None
+    best_score = 0.0
+    for old in old_pool:
+        if old.id in used_ids:
+            continue
+        ok = _norm_topic_key(old.topic_title)
+        if nk == ok and old.unit_number == new_unit:
+            return old
+        sim = SequenceMatcher(None, nk, ok).ratio()
+        if old.unit_number == new_unit and sim >= 0.86 and sim > best_score:
+            best = old
+            best_score = sim
+        elif nk == ok and best is None:
+            best = old
+            best_score = 0.92
+    return best
+
+
+def preview_syllabus_for_subject(
     db: Session,
     user_id: str,
     subject_id: str,
     source_filename: str,
     raw_text: str | None = None,
     file_path: Path | None = None,
-) -> Syllabus:
-    """Create a hierarchical Syllabus + SyllabusTopic tree (with unassessed TopicMastery) from text or file."""
+) -> dict[str, Any]:
+    """Parse syllabus text/file into a Unit->Topic->Subtopic preview without modifying database state."""
     subj = db.get(Subject, subject_id)
     if subj is None or subj.user_id != user_id:
         raise PermissionError("Subject not found or unauthorized.")
@@ -388,6 +423,210 @@ def create_syllabus_for_subject(
     topic_specs = parse_syllabus_hierarchy(raw_text)
     if not topic_specs:
         raise ValueError("No syllabus topics could be parsed from the uploaded syllabus.")
+
+    latest_syl = (
+        db.query(Syllabus)
+        .filter(Syllabus.user_id == user_id, Syllabus.subject_id == subject_id)
+        .order_by(Syllabus.parsed_at.desc())
+        .first()
+    )
+    old_topics = (
+        db.query(SyllabusTopic).filter(SyllabusTopic.syllabus_id == latest_syl.id).all()
+        if latest_syl is not None
+        else []
+    )
+    used_ids: set[str] = set()
+    preserved = 0
+    new_cnt = 0
+    units_map: dict[int, dict[str, Any]] = {}
+    total_sub = 0
+
+    for spec in topic_specs:
+        m_main = _match_existing_topic(spec.unit_number, spec.topic_title, old_topics, used_ids)
+        if m_main is not None:
+            used_ids.add(m_main.id)
+            preserved += 1
+        else:
+            new_cnt += 1
+        sub_items: list[dict[str, Any]] = []
+        for sub_t in spec.subtopics:
+            total_sub += 1
+            m_sub = _match_existing_topic(spec.unit_number, sub_t, old_topics, used_ids)
+            if m_sub is not None:
+                used_ids.add(m_sub.id)
+                preserved += 1
+            else:
+                new_cnt += 1
+            sub_items.append({"topic_title": sub_t, "preserved": m_sub is not None})
+
+        u_entry = units_map.setdefault(
+            spec.unit_number,
+            {"unit_number": spec.unit_number, "unit_title": spec.unit_title, "topics": []},
+        )
+        u_entry["topics"].append(
+            {
+                "topic_title": spec.topic_title,
+                "preserved": m_main is not None,
+                "subtopics": sub_items,
+            }
+        )
+
+    return {
+        "subject_id": subject_id,
+        "source_filename": source_filename,
+        "has_existing_syllabus": latest_syl is not None,
+        "total_main_topics": len(topic_specs),
+        "total_subtopics": total_sub,
+        "preserved_topics_count": preserved,
+        "new_topics_count": new_cnt,
+        "removed_topics_count": max(0, len(old_topics) - len(used_ids)),
+        "units": [units_map[u] for u in sorted(units_map.keys())],
+    }
+
+
+def create_syllabus_for_subject(
+    db: Session,
+    user_id: str,
+    subject_id: str,
+    source_filename: str,
+    raw_text: str | None = None,
+    file_path: Path | None = None,
+    replace_existing: bool = True,
+) -> Syllabus:
+    """Create or replace a hierarchical Syllabus tree while preserving matching topic IDs & student progress."""
+    subj = db.get(Subject, subject_id)
+    if subj is None or subj.user_id != user_id:
+        raise PermissionError("Subject not found or unauthorized.")
+
+    if raw_text is None:
+        if file_path is None:
+            raise ValueError("Either raw_text or file_path must be provided.")
+        raw_text = _extract_raw_syllabus_text(file_path, source_filename)
+
+    topic_specs = parse_syllabus_hierarchy(raw_text)
+    if not topic_specs:
+        raise ValueError("No syllabus topics could be parsed from the uploaded syllabus.")
+
+    latest_syl = (
+        db.query(Syllabus)
+        .filter(Syllabus.user_id == user_id, Syllabus.subject_id == subject_id)
+        .order_by(Syllabus.parsed_at.desc())
+        .first()
+    )
+    if latest_syl is not None and replace_existing:
+        old_topics = (
+            db.query(SyllabusTopic)
+            .filter(SyllabusTopic.syllabus_id == latest_syl.id)
+            .order_by(SyllabusTopic.order_index.asc())
+            .all()
+        )
+        used_ids: set[str] = set()
+        order_counter = 0
+
+        for spec in topic_specs:
+            order_counter += 1
+            matched_parent = _match_existing_topic(spec.unit_number, spec.topic_title, old_topics, used_ids)
+            if matched_parent is not None:
+                used_ids.add(matched_parent.id)
+                matched_parent.parent_topic_id = None
+                matched_parent.node_level = "topic"
+                matched_parent.order_index = order_counter
+                matched_parent.unit_number = spec.unit_number
+                matched_parent.unit_title = spec.unit_title
+                matched_parent.topic_title = spec.topic_title
+                matched_parent.study_hours_est = spec.study_hours_est
+                parent_row = matched_parent
+            else:
+                parent_row = SyllabusTopic(
+                    syllabus_id=latest_syl.id,
+                    parent_topic_id=None,
+                    node_level="topic",
+                    order_index=order_counter,
+                    unit_number=spec.unit_number,
+                    unit_title=spec.unit_title,
+                    topic_title=spec.topic_title,
+                    study_hours_est=spec.study_hours_est,
+                    material_coverage_status="missing",
+                    material_coverage_score=0.0,
+                    study_completion_pct=0.0,
+                )
+                db.add(parent_row)
+                db.flush()
+                db.add(
+                    TopicMastery(
+                        user_id=user_id,
+                        topic_id=parent_row.id,
+                        mastery_status="not_assessed",
+                        mastery_score=None,
+                        attempts_count=0,
+                        model_used="none",
+                    )
+                )
+
+            if spec.subtopics:
+                sub_hours = round(max(0.5, spec.study_hours_est / len(spec.subtopics)), 2)
+                for sub_title in spec.subtopics:
+                    order_counter += 1
+                    matched_child = _match_existing_topic(spec.unit_number, sub_title, old_topics, used_ids)
+                    if matched_child is not None:
+                        used_ids.add(matched_child.id)
+                        matched_child.parent_topic_id = parent_row.id
+                        matched_child.node_level = "subtopic"
+                        matched_child.order_index = order_counter
+                        matched_child.unit_number = spec.unit_number
+                        matched_child.unit_title = spec.unit_title
+                        matched_child.topic_title = sub_title
+                        matched_child.study_hours_est = sub_hours
+                    else:
+                        child = SyllabusTopic(
+                            syllabus_id=latest_syl.id,
+                            parent_topic_id=parent_row.id,
+                            node_level="subtopic",
+                            order_index=order_counter,
+                            unit_number=spec.unit_number,
+                            unit_title=spec.unit_title,
+                            topic_title=sub_title,
+                            study_hours_est=sub_hours,
+                            material_coverage_status="missing",
+                            material_coverage_score=0.0,
+                            study_completion_pct=0.0,
+                        )
+                        db.add(child)
+                        db.flush()
+                        db.add(
+                            TopicMastery(
+                                user_id=user_id,
+                                topic_id=child.id,
+                                mastery_status="not_assessed",
+                                mastery_score=None,
+                                attempts_count=0,
+                                model_used="none",
+                            )
+                        )
+
+        removed_ids = [t.id for t in old_topics if t.id not in used_ids]
+        if removed_ids:
+            db.query(Quiz).filter(Quiz.topic_id.in_(removed_ids)).update({"topic_id": None}, synchronize_session=False)
+            db.query(FlashcardReview).filter(FlashcardReview.topic_id.in_(removed_ids)).update(
+                {"topic_id": None}, synchronize_session=False
+            )
+            db.query(StudyTask).filter(StudyTask.topic_id.in_(removed_ids)).delete(synchronize_session=False)
+            db.query(TopicMapping).filter(TopicMapping.topic_id.in_(removed_ids)).delete(synchronize_session=False)
+            db.query(TopicMastery).filter(TopicMastery.topic_id.in_(removed_ids)).delete(synchronize_session=False)
+            db.query(SyllabusTopic).filter(SyllabusTopic.id.in_(removed_ids)).delete(synchronize_session=False)
+
+        db.query(RevisionArtifact).filter(
+            RevisionArtifact.user_id == user_id,
+            RevisionArtifact.subject_id == subject_id,
+        ).delete(synchronize_session=False)
+
+        latest_syl.source_filename = source_filename
+        latest_syl.raw_text = raw_text
+        latest_syl.coverage_dirty = True
+        latest_syl.parsed_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(latest_syl)
+        return latest_syl
 
     syllabus = Syllabus(
         user_id=user_id,

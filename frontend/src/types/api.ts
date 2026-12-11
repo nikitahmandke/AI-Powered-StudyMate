@@ -30,10 +30,54 @@ export interface SubjectItem {
   name: string;
   code: string;
   exam_date?: string | null;
+  daily_hours_pref?: number | null;
+  notes?: string | null;
+  is_archived?: boolean;
   created_at: string;
   latest_syllabus_id?: string | null;
   material_coverage_pct: number;
   topic_count: number;
+}
+
+export interface SubjectImpactResponse {
+  subject_id: string;
+  subject_name: string;
+  documents_count: number;
+  syllabi_count: number;
+  topics_count: number;
+  study_tasks_count: number;
+  quizzes_count: number;
+  revision_artifacts_count: number;
+  chat_sessions_count: number;
+  mastery_records_count: number;
+}
+
+export interface SyllabusPreviewResponse {
+  subject_id: string;
+  source_filename: string;
+  has_existing_syllabus: boolean;
+  total_main_topics: number;
+  total_subtopics: number;
+  preserved_topics_count: number;
+  new_topics_count: number;
+  removed_topics_count: number;
+  units: {
+    unit_number: number;
+    unit_title: string;
+    topics: {
+      topic_title: string;
+      preserved: boolean;
+      subtopics: { topic_title: string; preserved: boolean }[];
+    }[];
+  }[];
+}
+
+export interface DocumentDeleteResponse {
+  deleted_document_id: string;
+  cancelled_jobs: number;
+  deleted_chunks: number;
+  removed_disk_file: boolean;
+  syllabi_marked_dirty: number;
 }
 
 export interface SupportingEvidenceRef {

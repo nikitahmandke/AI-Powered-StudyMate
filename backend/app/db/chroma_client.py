@@ -90,3 +90,32 @@ class StudyMateVectorStore:
     def delete_user_document(self, user_id: str, doc_id: str) -> None:
         """Delete all vectors belonging to a specific user's document."""
         self.collection.delete(where={"$and": [{"user_id": user_id}, {"doc_id": doc_id}]})
+
+    def update_document_metadata(
+        self,
+        user_id: str,
+        doc_id: str,
+        *,
+        subject_id: str | None = None,
+        update_subject: bool = False,
+        source_filename: str | None = None,
+    ) -> int:
+        """Update ChromaDB chunk metadata in-place when a material is renamed or reassigned."""
+        raw = self.collection.get(
+            where={"$and": [{"user_id": user_id}, {"doc_id": doc_id}]},
+            include=["metadatas"],
+        )
+        ids = raw.get("ids", []) or []
+        metas = raw.get("metadatas", []) or []
+        if not ids:
+            return 0
+        updated_metas: list[dict[str, Any]] = []
+        for m in metas:
+            nm = dict(m or {})
+            if update_subject:
+                nm["subject_id"] = subject_id or ""
+            if source_filename is not None:
+                nm["source_filename"] = source_filename
+            updated_metas.append(nm)
+        self.collection.update(ids=ids, metadatas=updated_metas)
+        return len(ids)

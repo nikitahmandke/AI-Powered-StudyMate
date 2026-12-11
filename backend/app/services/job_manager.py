@@ -149,6 +149,9 @@ class StudyMateJobManager:
             "subject_id": initial_state.get("subject_id"),
             "syllabus_id": initial_state.get("syllabus_id"),
             "prefer_handwritten": bool(initial_state.get("prefer_handwritten", False)),
+            "ocr_mode": str(initial_state.get("ocr_mode") or "fast"),
+            "page_start": initial_state.get("page_start"),
+            "page_end": initial_state.get("page_end"),
             "auto_generate_quiz": bool(initial_state.get("auto_generate_quiz", False)),
             "daily_hours": float(initial_state.get("daily_hours", 2.0)),
             "document_id": initial_state.get("document_id"),
@@ -176,8 +179,22 @@ class StudyMateJobManager:
             with session_factory() as worker_db:
                 vstore = vector_store_factory()
                 try:
-                    def _prog(pct: float, step: str) -> None:
-                        self._update_job(worker_db, job_id, status="running", progress_pct=pct, current_step=step)
+                    latest_telemetry: dict[str, Any] | None = None
+
+                    def _prog(pct: float, step: str, telemetry: dict[str, Any] | None = None) -> None:
+                        nonlocal latest_telemetry
+                        if telemetry is not None:
+                            latest_telemetry = telemetry
+                            self._update_job(
+                                worker_db,
+                                job_id,
+                                status="running",
+                                progress_pct=pct,
+                                current_step=step,
+                                result={"retry_params": retry_params, "telemetry": telemetry},
+                            )
+                        else:
+                            self._update_job(worker_db, job_id, status="running", progress_pct=pct, current_step=step)
 
                     def _chk() -> bool:
                         return self.is_cancelled(job_id)
@@ -202,6 +219,9 @@ class StudyMateJobManager:
                             original_filename=work_state.get("original_filename"),
                             subject_id=work_state.get("subject_id"),
                             prefer_handwritten=bool(work_state.get("prefer_handwritten", False)),
+                            ocr_mode=str(work_state.get("ocr_mode") or "fast"),
+                            page_start=work_state.get("page_start"),
+                            page_end=work_state.get("page_end"),
                             progress_cb=_prog,
                             cancel_check=_chk,
                         )
@@ -246,6 +266,7 @@ class StudyMateJobManager:
                     st = res["state"]
                     payload = {
                         "retry_params": retry_params,
+                        "telemetry": latest_telemetry,
                         "interrupted": res["interrupted"],
                         "next_nodes": res["next_nodes"],
                         "document_id": st.get("document_id"),
@@ -457,8 +478,22 @@ class StudyMateJobManager:
             with session_factory() as worker_db:
                 vstore = vector_store_factory()
                 try:
-                    def _prog(pct: float, step: str) -> None:
-                        self._update_job(worker_db, job_id, status="running", progress_pct=pct, current_step=step)
+                    latest_telemetry: dict[str, Any] | None = None
+
+                    def _prog(pct: float, step: str, telemetry: dict[str, Any] | None = None) -> None:
+                        nonlocal latest_telemetry
+                        if telemetry is not None:
+                            latest_telemetry = telemetry
+                            self._update_job(
+                                worker_db,
+                                job_id,
+                                status="running",
+                                progress_pct=pct,
+                                current_step=step,
+                                result={"retry_params": retry_params, "telemetry": telemetry},
+                            )
+                        else:
+                            self._update_job(worker_db, job_id, status="running", progress_pct=pct, current_step=step)
 
                     def _chk() -> bool:
                         return self.is_cancelled(job_id)
@@ -597,6 +632,82 @@ class StudyMateJobManager:
                         progress_pct=100.0,
                         current_step="failed",
                         result={"retry_params": retry_params},
+                        error_message=str(exc),
+                    )
+
+        self._executor.submit(_worker)
+        return job
+
+    def submit_revision_job(
+        self,
+        *,
+        db: Session,
+        user_id: str,
+        payload: dict[str, Any],
+        session_factory: sessionmaker,
+        vector_store_factory: Callable[[], Any],
+    ) -> BackgroundJob:
+        """Execute Unit/Subject Smart Revision generation asynchronously with SSE topic progress."""
+        job_id = str(uuid.uuid4())
+        thread_id = f"rev_{uuid.uuid4().hex[:14]}"
+        job = BackgroundJob(
+            id=job_id,
+            user_id=user_id,
+            job_type="revision_generation",
+            status="queued",
+            progress_pct=5.0,
+            current_step="queued_for_revision_generation",
+            thread_id=thread_id,
+        )
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+
+        def _worker() -> None:
+            from app.services.revision_service import generate_or_get_revision
+
+            with session_factory() as wdb:
+                vs = vector_store_factory()
+                try:
+                    self._update_job(wdb, job_id, status="running", progress_pct=8.0, current_step="preparing_topics")
+
+                    def _on_prog(pct: float, step: str) -> None:
+                        self._update_job(
+                            wdb,
+                            job_id,
+                            status="running",
+                            progress_pct=min(94.0, max(10.0, float(pct))),
+                            current_step=step,
+                        )
+
+                    art = generate_or_get_revision(
+                        db=wdb,
+                        vector_store=vs,
+                        user_id=user_id,
+                        subject_id=payload.get("subject_id"),
+                        topic_id=payload.get("topic_id"),
+                        unit_number=payload.get("unit_number"),
+                        document_ids=payload.get("document_ids"),
+                        scope=payload.get("scope", "topic"),
+                        mode=payload.get("mode", "summary"),
+                        force_refresh=bool(payload.get("force_refresh", False)),
+                        progress_cb=_on_prog,
+                    )
+                    self._update_job(
+                        wdb,
+                        job_id,
+                        status="completed",
+                        progress_pct=100.0,
+                        current_step="completed",
+                        result={"artifact_id": art.id},
+                    )
+                except Exception as exc:
+                    self._update_job(
+                        wdb,
+                        job_id,
+                        status="failed",
+                        progress_pct=100.0,
+                        current_step="failed",
                         error_message=str(exc),
                     )
 

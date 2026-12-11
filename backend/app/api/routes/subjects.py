@@ -14,14 +14,23 @@ from app.db.models import Subject, Syllabus, SyllabusTopic, TopicMastery, User
 from app.db.session import get_db
 from app.schemas.contracts import (
     SubjectCreateRequest,
+    SubjectDeleteResponse,
+    SubjectImpactResponse,
     SubjectResponse,
+    SubjectUpdateRequest,
     SupportingEvidenceRef,
     SyllabusCoverageResponse,
+    SyllabusPreviewResponse,
     SyllabusTextUploadRequest,
     SyllabusTopicDetail,
     SyllabusTopicMergeRequest,
     SyllabusTopicUpdateRequest,
     SyllabusUnitGroup,
+)
+from app.services.material_service import (
+    delete_subject_cascade,
+    get_subject_deletion_impact,
+    update_subject_metadata,
 )
 from app.services.syllabus_service import (
     create_syllabus_for_subject,
@@ -29,6 +38,7 @@ from app.services.syllabus_service import (
     get_cached_coverage_report,
     map_syllabus_coverage,
     merge_syllabus_topics,
+    preview_syllabus_for_subject,
     reparse_existing_syllabus,
     update_syllabus_topic,
 )
@@ -176,6 +186,9 @@ def create_subject(
         name=payload.name.strip(),
         code=payload.code,
         exam_date=payload.exam_date,
+        daily_hours_pref=payload.daily_hours_pref,
+        notes=payload.notes.strip() if payload.notes else None,
+        is_archived=False,
     )
     db.add(subj)
     db.commit()
@@ -185,38 +198,168 @@ def create_subject(
         name=subj.name,
         code=subj.code,
         exam_date=subj.exam_date,
+        daily_hours_pref=subj.daily_hours_pref,
+        notes=subj.notes,
+        is_archived=bool(subj.is_archived),
         created_at=subj.created_at,
+    )
+
+
+def _subject_to_response(db: Session, user_id: str, subj: Subject) -> SubjectResponse:
+    latest_syl = (
+        db.query(Syllabus)
+        .filter(Syllabus.subject_id == subj.id, Syllabus.user_id == user_id)
+        .order_by(Syllabus.parsed_at.desc())
+        .first()
+    )
+    t_cnt = db.query(SyllabusTopic).filter(SyllabusTopic.syllabus_id == latest_syl.id).count() if latest_syl else 0
+    return SubjectResponse(
+        id=subj.id,
+        name=subj.name,
+        code=subj.code,
+        exam_date=subj.exam_date,
+        daily_hours_pref=getattr(subj, "daily_hours_pref", None),
+        notes=getattr(subj, "notes", None),
+        is_archived=bool(getattr(subj, "is_archived", False)),
+        created_at=subj.created_at,
+        latest_syllabus_id=latest_syl.id if latest_syl else None,
+        material_coverage_pct=latest_syl.material_coverage_pct if latest_syl else 0.0,
+        topic_count=t_cnt,
     )
 
 
 @router.get("", response_model=list[SubjectResponse], summary="List subjects for authenticated user")
 def list_subjects(
+    include_archived: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[SubjectResponse]:
-    subjects = db.query(Subject).filter(Subject.user_id == current_user.id).order_by(Subject.created_at.desc()).all()
-    out: list[SubjectResponse] = []
-    for subj in subjects:
-        latest_syl = (
-            db.query(Syllabus)
-            .filter(Syllabus.subject_id == subj.id, Syllabus.user_id == current_user.id)
-            .order_by(Syllabus.parsed_at.desc())
-            .first()
+    q = db.query(Subject).filter(Subject.user_id == current_user.id)
+    if not include_archived:
+        q = q.filter(Subject.is_archived.is_(False))
+    subjects = q.order_by(Subject.created_at.desc()).all()
+    return [_subject_to_response(db, current_user.id, subj) for subj in subjects]
+
+
+@router.patch("/{subject_id}", response_model=SubjectResponse, summary="Edit subject metadata, exam date, study prefs, or archive status")
+def patch_subject(
+    subject_id: str,
+    payload: SubjectUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SubjectResponse:
+    try:
+        subj = update_subject_metadata(
+            db,
+            current_user.id,
+            subject_id,
+            name=payload.name,
+            code=payload.code,
+            exam_date=payload.exam_date,
+            clear_exam_date=payload.clear_exam_date,
+            daily_hours_pref=payload.daily_hours_pref,
+            notes=payload.notes,
+            is_archived=payload.is_archived,
         )
-        t_cnt = db.query(SyllabusTopic).filter(SyllabusTopic.syllabus_id == latest_syl.id).count() if latest_syl else 0
-        out.append(
-            SubjectResponse(
-                id=subj.id,
-                name=subj.name,
-                code=subj.code,
-                exam_date=subj.exam_date,
-                created_at=subj.created_at,
-                latest_syllabus_id=latest_syl.id if latest_syl else None,
-                material_coverage_pct=latest_syl.material_coverage_pct if latest_syl else 0.0,
-                topic_count=t_cnt,
-            )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return _subject_to_response(db, current_user.id, subj)
+
+
+@router.get("/{subject_id}/impact", response_model=SubjectImpactResponse, summary="Preview associated records before deleting a subject")
+def subject_impact(
+    subject_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SubjectImpactResponse:
+    try:
+        data = get_subject_deletion_impact(db, current_user.id, subject_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return SubjectImpactResponse(**data)
+
+
+@router.delete("/{subject_id}", response_model=SubjectDeleteResponse, summary="Delete subject with optional material deletion or reassignment")
+def delete_subject(
+    subject_id: str,
+    request: Request,
+    delete_materials: bool = Query(default=False),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SubjectDeleteResponse:
+    vstore = get_vector_store(request)
+    try:
+        res = delete_subject_cascade(
+            db,
+            vstore,
+            current_user.id,
+            subject_id,
+            delete_materials=delete_materials,
         )
-    return out
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return SubjectDeleteResponse(**res)
+
+
+@router.post(
+    "/{subject_id}/syllabus/preview",
+    response_model=SyllabusPreviewResponse,
+    summary="Preview parsed syllabus hierarchy & topic preservation before replacing",
+)
+def preview_syllabus_text(
+    subject_id: str,
+    payload: SyllabusTextUploadRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SyllabusPreviewResponse:
+    try:
+        prev = preview_syllabus_for_subject(
+            db=db,
+            user_id=current_user.id,
+            subject_id=subject_id,
+            source_filename=payload.source_filename,
+            raw_text=payload.raw_text,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return SyllabusPreviewResponse(**prev)
+
+
+@router.post(
+    "/{subject_id}/syllabus/file/preview",
+    response_model=SyllabusPreviewResponse,
+    summary="Preview parsed PDF/DOCX/TXT syllabus file before replacing",
+)
+async def preview_syllabus_file(
+    subject_id: str,
+    request: Request,
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SyllabusPreviewResponse:
+    _get_owned_subject(db, current_user.id, subject_id)
+    dest = get_upload_root(request) / current_user.id / "syllabi_preview"
+    saved_path, orig_name = await save_validated_upload(file, dest, str(uuid.uuid4()))
+    try:
+        prev = preview_syllabus_for_subject(
+            db=db,
+            user_id=current_user.id,
+            subject_id=subject_id,
+            source_filename=orig_name,
+            file_path=saved_path,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    finally:
+        try:
+            saved_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return SyllabusPreviewResponse(**prev)
 
 
 @router.post(

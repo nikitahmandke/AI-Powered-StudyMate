@@ -73,12 +73,18 @@ class StudyMateModelManager:
             return self._classifier_bundle
 
     def get_rapidocr(self) -> Any:
-        """Lazy-load lightweight CPU ONNX RapidOCR (DBNet line detector + SVTR recognizer)."""
+        """Lazy-load cached CPU ONNX RapidOCR tuned for multi-page upright notes (no redundant angle cls)."""
         with self._lock:
             if self._rapidocr_engine is None:
                 from rapidocr_onnxruntime import RapidOCR
 
-                self._rapidocr_engine = RapidOCR()
+                settings = get_settings()
+                threads = min(4, max(1, settings.cpu_threads // 2))
+                self._rapidocr_engine = RapidOCR(
+                    use_cls=False,
+                    intra_op_num_threads=threads,
+                    inter_op_num_threads=1,
+                )
             return self._rapidocr_engine
 
     def get_trocr(self) -> tuple[Any, Any]:

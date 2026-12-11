@@ -86,6 +86,9 @@ def material_extract_dup_node(state: StudyMateState, config: RunnableConfig) -> 
                     original_filename=state.get("original_filename"),
                     subject_id=state.get("subject_id"),
                     prefer_handwritten=bool(state.get("prefer_handwritten", False)),
+                    ocr_mode=str(state.get("ocr_mode") or "fast"),
+                    page_start=state.get("page_start"),
+                    page_end=state.get("page_end"),
                 )
                 if ing.status == "failed":
                     lat = int((time.perf_counter() - t0) * 1000)

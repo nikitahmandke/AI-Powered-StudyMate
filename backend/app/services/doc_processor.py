@@ -5,9 +5,12 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 import hashlib
+import inspect
 import io
+import json
 from pathlib import Path
 import re
+import time
 
 import numpy as np
 import pymupdf
@@ -19,8 +22,38 @@ from docx.text.paragraph import Paragraph as DocxParagraph
 from PIL import Image
 from pptx import Presentation
 
+from app.core.config import get_settings
 from app.services.ocr_router import extract_text_hybrid_ocr
 from app.services.text_chunker import ExtractedUnit
+
+
+def _emit_prog(progress_cb, pct: float, step: str, telemetry: dict | None = None) -> None:
+    if not progress_cb:
+        return
+    try:
+        sig = inspect.signature(progress_cb)
+        if len(sig.parameters) >= 3:
+            progress_cb(pct, step, telemetry or {})
+        else:
+            progress_cb(pct, step)
+    except Exception:
+        progress_cb(pct, step)
+
+
+def _render_pdf_page_rgb(page, dpi: int) -> Image.Image:
+    """Render PyMuPDF page directly into RGB PIL Image without PNG encode/decode overhead."""
+    pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB)
+    return Image.frombytes("RGB", (pix.w, pix.h), pix.samples)
+
+
+def _ocr_cache_dir_for_file(path: Path, ocr_mode: str) -> Path:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    cache_dir = get_settings().ml_cache_root / "ocr_cache" / f"{h.hexdigest()[:24]}_{ocr_mode}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
 
 
 @dataclass
@@ -64,6 +97,7 @@ def _ocr_pil_image(
     page_number: int | None = None,
     slide_number: int | None = None,
     prefer_handwritten: bool = False,
+    ocr_mode: str = "fast",
     allow_trocr_fallback: bool = True,
     line_details_sink: list[dict] | None = None,
     line_progress_cb=None,
@@ -72,6 +106,7 @@ def _ocr_pil_image(
     res = extract_text_hybrid_ocr(
         image,
         prefer_handwritten=prefer_handwritten,
+        ocr_mode=ocr_mode,
         allow_trocr_fallback=allow_trocr_fallback,
         line_progress_cb=line_progress_cb,
         cancel_check=cancel_check,
@@ -104,82 +139,171 @@ def _ocr_pil_image(
 def extract_pdf_units(
     path: Path,
     prefer_handwritten: bool = False,
+    ocr_mode: str = "fast",
+    page_start: int | None = None,
+    page_end: int | None = None,
     progress_cb=None,
     cancel_check=None,
 ) -> DocumentExtractionResult:
-    """Extract PDF page-by-page; automatically OCR scanned or mixed-content image pages with live progress."""
+    """Extract PDF pages with direct RGB rendering, D:-drive page caching, ETA telemetry, and fast/accurate OCR."""
     from app.services.ocr_router import ExtractionCancelledError
 
+    mode = "accurate" if str(ocr_mode).lower() == "accurate" else "fast"
+    dpi = 130 if mode == "accurate" else 105
     result = DocumentExtractionResult()
     try:
         doc = pymupdf.open(path)
     except Exception as exc:
         raise ValueError(f"Unable to parse PDF '{path.name}': {exc}") from exc
 
-    total_pages = len(doc)
-    result.page_or_slide_count = total_pages
+    doc_total = len(doc)
+    p_start_idx = max(0, (int(page_start) - 1)) if page_start else 0
+    p_end_idx = min(doc_total, int(page_end)) if page_end else doc_total
+    if p_end_idx <= p_start_idx:
+        p_start_idx, p_end_idx = 0, doc_total
+    selected_indices = list(range(p_start_idx, p_end_idx))
+    total_selected = max(1, len(selected_indices))
+    result.page_or_slide_count = doc_total
     ocr_confs: list[float] = []
+    cache_dir = _ocr_cache_dir_for_file(path, mode)
+    started_ts = time.perf_counter()
+    computed_pages = 0
+    computed_sec = 0.0
 
     try:
-        for p_idx in range(total_pages):
+        for seq_i, p_idx in enumerate(selected_indices):
             if cancel_check and cancel_check():
                 raise ExtractionCancelledError("PDF extraction cancelled by user.")
             page = doc[p_idx]
             pno = p_idx + 1
             ref_label = f"p. {pno}"
-            if progress_cb:
-                pct = 12.0 + (p_idx / max(1, total_pages)) * 58.0
-                progress_cb(round(pct, 1), f"extracting_page_{pno}_of_{total_pages}")
+            elapsed_total = round(time.perf_counter() - started_ts, 2)
+            avg_per_page = (computed_sec / computed_pages) if computed_pages > 0 else None
+            rem_pages = total_selected - seq_i
+            eta_sec = round(avg_per_page * rem_pages, 1) if avg_per_page is not None else None
+            pct = 12.0 + (seq_i / total_selected) * 58.0
+            _emit_prog(
+                progress_cb,
+                round(pct, 1),
+                f"extracting_page_{pno}_of_{p_end_idx}",
+                {
+                    "pages_done": seq_i,
+                    "total_pages": total_selected,
+                    "pdf_total_pages": doc_total,
+                    "current_page": pno,
+                    "elapsed_sec": elapsed_total,
+                    "sec_per_page": round(avg_per_page, 2) if avg_per_page is not None else None,
+                    "eta_sec": eta_sec,
+                    "ocr_mode": mode,
+                },
+            )
 
+            # Reuse D: page cache instantly if already extracted under same file hash & ocr_mode
+            cache_file = cache_dir / f"page_{pno}.json"
+            if cache_file.exists():
+                try:
+                    cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                    if cached.get("text"):
+                        u = ExtractedUnit(
+                            text=cached["text"],
+                            ref_label=ref_label,
+                            page_number=pno,
+                            ocr_used=bool(cached.get("ocr_used")),
+                            ocr_engine=cached.get("ocr_engine"),
+                            ocr_confidence=cached.get("ocr_confidence"),
+                            source_modality=cached.get("source_modality", "text"),
+                        )
+                        result.units.append(u)
+                        if u.ocr_used:
+                            result.ocr_used = True
+                            if u.ocr_confidence is not None:
+                                ocr_confs.append(float(u.ocr_confidence))
+                                if float(u.ocr_confidence) < 60.0:
+                                    result.low_confidence_warning = True
+                        if cached.get("line_detail"):
+                            result.ocr_line_details.append(cached["line_detail"])
+                    _emit_prog(
+                        progress_cb,
+                        round(12.0 + ((seq_i + 1) / total_selected) * 58.0, 1),
+                        f"cached_page_{pno}_of_{p_end_idx}",
+                        {
+                            "pages_done": seq_i + 1,
+                            "total_pages": total_selected,
+                            "pdf_total_pages": doc_total,
+                            "current_page": pno,
+                            "elapsed_sec": round(time.perf_counter() - started_ts, 2),
+                            "ocr_mode": mode,
+                            "cached_hit": True,
+                        },
+                    )
+                    continue
+                except Exception:
+                    pass
+
+            p_t0 = time.perf_counter()
             native_txt = page.get_text("text").strip()
+            native_word_cnt = len(re.findall(r"[A-Za-z0-9]{2,}", native_txt))
             images = page.get_images(full=True)
+            is_reliable_native = len(native_txt) >= 120 and native_word_cnt >= 20
 
-            # Mixed-content or scanned page detection: sparse selectable text + raster imagery
-            if len(native_txt) < 35 and (len(images) > 0 or len(native_txt) == 0):
-                def _line_cb(done_l: int, tot_l: int, _p=pno) -> None:
+            page_unit: ExtractedUnit | None = None
+            before_details = len(result.ocr_line_details)
+
+            # Scanned / sparse / watermark-only page detection -> run adaptive OCR
+            if not is_reliable_native and (len(images) > 0 or len(native_txt) < 120):
+                def _line_cb(done_l: int, tot_l: int, _p=pno, _si=seq_i) -> None:
                     if progress_cb:
-                        base_pct = 12.0 + ((_p - 1) / max(1, total_pages)) * 58.0
-                        span_pct = 58.0 / max(1, total_pages)
-                        progress_cb(
+                        base_pct = 12.0 + (_si / total_selected) * 58.0
+                        span_pct = 58.0 / total_selected
+                        _emit_prog(
+                            progress_cb,
                             round(base_pct + span_pct * (done_l / max(1, tot_l)), 1),
-                            f"ocr_page_{_p}_of_{total_pages}_line_{done_l}_of_{tot_l}",
+                            f"ocr_page_{_p}_of_{p_end_idx}_line_{done_l}_of_{tot_l}",
+                            {
+                                "pages_done": _si,
+                                "total_pages": total_selected,
+                                "pdf_total_pages": doc_total,
+                                "current_page": _p,
+                                "elapsed_sec": round(time.perf_counter() - started_ts, 2),
+                                "ocr_mode": mode,
+                            },
                         )
 
-                pix = page.get_pixmap(dpi=150)
-                pil_img = Image.open(io.BytesIO(pix.tobytes("png")))
+                pil_img = _render_pdf_page_rgb(page, dpi=dpi)
                 ocr_unit = _ocr_pil_image(
                     pil_img,
                     ref_label=ref_label,
                     page_number=pno,
                     prefer_handwritten=prefer_handwritten,
+                    ocr_mode=mode,
                     line_details_sink=result.ocr_line_details,
                     line_progress_cb=_line_cb,
                     cancel_check=cancel_check,
                 )
                 if ocr_unit is not None:
-                    combined = f"{native_txt}\n{ocr_unit.text}".strip() if native_txt else ocr_unit.text
-                    ocr_unit.text = combined
+                    ocr_unit.text = f"{native_txt}\n{ocr_unit.text}".strip() if native_txt else ocr_unit.text
+                    page_unit = ocr_unit
                     result.units.append(ocr_unit)
                     result.ocr_used = True
                     if ocr_unit.ocr_confidence is not None:
                         ocr_confs.append(ocr_unit.ocr_confidence)
                         if ocr_unit.ocr_confidence < 60.0:
                             result.low_confidence_warning = True
-                    continue
-                elif not native_txt:
+                elif native_txt:
+                    page_unit = ExtractedUnit(text=native_txt, ref_label=ref_label, page_number=pno)
+                    result.units.append(page_unit)
+                else:
                     result.warnings.append(f"Page {pno}: no extractable text or OCR output.")
-                    continue
-
-            if native_txt:
+            else:
                 extra_ocr_parts: list[str] = []
                 if len(images) > 0 and len(native_txt) < 250:
-                    pix = page.get_pixmap(dpi=150)
-                    pil_img = Image.open(io.BytesIO(pix.tobytes("png")))
+                    pil_img = _render_pdf_page_rgb(page, dpi=dpi)
                     ocr_unit = _ocr_pil_image(
                         pil_img,
                         ref_label=ref_label,
                         page_number=pno,
                         prefer_handwritten=prefer_handwritten,
+                        ocr_mode=mode,
                         cancel_check=cancel_check,
                     )
                     if ocr_unit and len(ocr_unit.text) > len(native_txt) + 20:
@@ -189,7 +313,35 @@ def extract_pdf_units(
                             ocr_confs.append(ocr_unit.ocr_confidence)
 
                 full_page_txt = "\n".join([native_txt, *extra_ocr_parts]).strip()
-                result.units.append(ExtractedUnit(text=full_page_txt, ref_label=ref_label, page_number=pno))
+                page_unit = ExtractedUnit(text=full_page_txt, ref_label=ref_label, page_number=pno)
+                result.units.append(page_unit)
+
+            computed_pages += 1
+            computed_sec += time.perf_counter() - p_t0
+            if page_unit is not None:
+                try:
+                    new_det = (
+                        result.ocr_line_details[before_details]
+                        if len(result.ocr_line_details) > before_details
+                        else None
+                    )
+                    cache_file.write_text(
+                        json.dumps(
+                            {
+                                "page_number": pno,
+                                "text": page_unit.text,
+                                "ocr_used": page_unit.ocr_used,
+                                "ocr_engine": page_unit.ocr_engine,
+                                "ocr_confidence": page_unit.ocr_confidence,
+                                "source_modality": page_unit.source_modality,
+                                "line_detail": new_det,
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
     finally:
         doc.close()
 
@@ -548,6 +700,7 @@ def extract_txt_units(path: Path) -> DocumentExtractionResult:
 def extract_image_units(
     path: Path,
     prefer_handwritten: bool = True,
+    ocr_mode: str = "fast",
     progress_cb=None,
     cancel_check=None,
 ) -> DocumentExtractionResult:
@@ -571,14 +724,17 @@ def extract_image_units(
             if progress_cb:
                 base_pct = 15.0 + ((_p - 1) / max(1, n_frames)) * 55.0
                 span_pct = 55.0 / max(1, n_frames)
-                progress_cb(
+                _emit_prog(
+                    progress_cb,
                     round(base_pct + span_pct * (done_l / max(1, tot_l)), 1),
                     f"ocr_image_p{_p}_line_{done_l}_of_{tot_l}",
+                    {"pages_done": _p - 1, "total_pages": n_frames, "current_page": _p, "ocr_mode": ocr_mode},
                 )
 
         ocr_res = extract_text_hybrid_ocr(
             pil_img.copy(),
             prefer_handwritten=prefer_handwritten,
+            ocr_mode=ocr_mode,
             line_progress_cb=_line_cb,
             cancel_check=cancel_check,
         )
@@ -623,12 +779,23 @@ def extract_document(
     path: Path,
     doc_format: str,
     prefer_handwritten: bool = False,
+    ocr_mode: str = "fast",
+    page_start: int | None = None,
+    page_end: int | None = None,
     progress_cb=None,
     cancel_check=None,
 ) -> DocumentExtractionResult:
     """Dispatch document extraction based on validated doc_format."""
     if doc_format == "pdf":
-        return extract_pdf_units(path, prefer_handwritten=prefer_handwritten, progress_cb=progress_cb, cancel_check=cancel_check)
+        return extract_pdf_units(
+            path,
+            prefer_handwritten=prefer_handwritten,
+            ocr_mode=ocr_mode,
+            page_start=page_start,
+            page_end=page_end,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
     if doc_format == "pptx":
         return extract_pptx_units(path)
     if doc_format == "docx":
@@ -636,5 +803,11 @@ def extract_document(
     if doc_format == "txt":
         return extract_txt_units(path)
     if doc_format == "image":
-        return extract_image_units(path, prefer_handwritten=prefer_handwritten, progress_cb=progress_cb, cancel_check=cancel_check)
+        return extract_image_units(
+            path,
+            prefer_handwritten=prefer_handwritten,
+            ocr_mode=ocr_mode,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
     raise ValueError(f"Unsupported doc_format: {doc_format}")

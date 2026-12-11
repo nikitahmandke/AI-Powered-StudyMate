@@ -4,6 +4,7 @@ import type {
   BackgroundJobItem,
   ChatMessageItem,
   ChatSessionSummary,
+  DocumentDeleteResponse,
   DocumentExtractedTextResponse,
   DocumentItem,
   DocumentUploadResponse,
@@ -21,8 +22,10 @@ import type {
   RevisionMode,
   RevisionReviewsSummary,
   StudyPlanResponse,
+  SubjectImpactResponse,
   SubjectItem,
   SyllabusCoverageResponse,
+  SyllabusPreviewResponse,
   UserProfile,
   YouTubePreviewResponse,
 } from "../types/api";
@@ -100,12 +103,55 @@ export const api = {
   me: () => request<UserProfile>("/api/v1/auth/me"),
 
   // Subjects & Syllabi
-  listSubjects: () => request<SubjectItem[]>("/api/v1/subjects"),
-  createSubject: (payload: { name: string; code: string; exam_date?: string | null }) =>
+  listSubjects: (includeArchived = false) =>
+    request<SubjectItem[]>(`/api/v1/subjects${includeArchived ? "?include_archived=true" : ""}`),
+  createSubject: (payload: {
+    name: string;
+    code: string;
+    exam_date?: string | null;
+    daily_hours_pref?: number | null;
+    notes?: string | null;
+  }) =>
     request<SubjectItem>("/api/v1/subjects", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  updateSubject: (
+    subjectId: string,
+    payload: {
+      name?: string;
+      code?: string;
+      exam_date?: string | null;
+      clear_exam_date?: boolean;
+      daily_hours_pref?: number | null;
+      notes?: string | null;
+      is_archived?: boolean;
+    }
+  ) =>
+    request<SubjectItem>(`/api/v1/subjects/${subjectId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  getSubjectImpact: (subjectId: string) =>
+    request<SubjectImpactResponse>(`/api/v1/subjects/${subjectId}/impact`),
+  deleteSubject: (subjectId: string, deleteMaterials = false) =>
+    request<{ deleted_subject_id: string; delete_materials: boolean; affected_documents: number }>(
+      `/api/v1/subjects/${subjectId}?delete_materials=${deleteMaterials ? "true" : "false"}`,
+      { method: "DELETE" }
+    ),
+  previewSyllabusText: (subjectId: string, payload: { source_filename: string; raw_text: string }) =>
+    request<SyllabusPreviewResponse>(`/api/v1/subjects/${subjectId}/syllabus/preview`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  previewSyllabusFile: (subjectId: string, file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return request<SyllabusPreviewResponse>(`/api/v1/subjects/${subjectId}/syllabus/file/preview`, {
+      method: "POST",
+      body: fd,
+    });
+  },
   uploadSyllabusText: (subjectId: string, payload: { source_filename: string; raw_text: string }) =>
     request<SyllabusCoverageResponse>(`/api/v1/subjects/${subjectId}/syllabus`, {
       method: "POST",
@@ -150,6 +196,9 @@ export const api = {
     subjectId?: string;
     syllabusId?: string;
     preferHandwritten?: boolean;
+    ocrMode?: "fast" | "accurate";
+    pageStart?: number | null;
+    pageEnd?: number | null;
     autoGenerateQuiz?: boolean;
     dailyHours?: number;
     background?: boolean;
@@ -159,6 +208,9 @@ export const api = {
     if (params.subjectId) fd.append("subject_id", params.subjectId);
     if (params.syllabusId) fd.append("syllabus_id", params.syllabusId);
     fd.append("prefer_handwritten", String(Boolean(params.preferHandwritten)));
+    if (params.ocrMode) fd.append("ocr_mode", params.ocrMode);
+    if (params.pageStart != null && params.pageStart > 0) fd.append("page_start", String(params.pageStart));
+    if (params.pageEnd != null && params.pageEnd > 0) fd.append("page_end", String(params.pageEnd));
     fd.append("auto_generate_quiz", String(Boolean(params.autoGenerateQuiz)));
     fd.append("daily_hours", String(params.dailyHours ?? 2.0));
     fd.append("background", String(params.background ?? true));
@@ -168,11 +220,28 @@ export const api = {
     });
   },
   listDocuments: () => request<DocumentItem[]>("/api/v1/documents"),
+  patchDocument: (
+    docId: string,
+    payload: { original_filename?: string; subject_id?: string | null; update_subject?: boolean }
+  ) =>
+    request<DocumentItem>(`/api/v1/documents/${docId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  reprocessDocument: (docId: string) =>
+    request<{ reindexed_count: number; skipped_count: number }>(`/api/v1/documents/${docId}/reprocess`, {
+      method: "POST",
+    }),
+  deleteDocument: (docId: string) =>
+    request<DocumentDeleteResponse>(`/api/v1/documents/${docId}`, { method: "DELETE" }),
   uploadHandwrittenBatch: (params: {
     files: File[];
     title?: string;
     subjectId?: string;
     syllabusId?: string;
+    ocrMode?: "fast" | "accurate";
+    pageStart?: number | null;
+    pageEnd?: number | null;
     dailyHours?: number;
     background?: boolean;
   }) => {
@@ -181,6 +250,9 @@ export const api = {
     if (params.title) fd.append("title", params.title);
     if (params.subjectId) fd.append("subject_id", params.subjectId);
     if (params.syllabusId) fd.append("syllabus_id", params.syllabusId);
+    if (params.ocrMode) fd.append("ocr_mode", params.ocrMode);
+    if (params.pageStart != null && params.pageStart > 0) fd.append("page_start", String(params.pageStart));
+    if (params.pageEnd != null && params.pageEnd > 0) fd.append("page_end", String(params.pageEnd));
     fd.append("daily_hours", String(params.dailyHours ?? 2.0));
     fd.append("background", String(params.background ?? true));
     return request<DocumentUploadResponse>("/api/v1/documents/upload-handwritten-batch", {
@@ -368,12 +440,13 @@ export const api = {
     }),
   getModelPerformance: () => request<ModelPerformanceResponse>("/api/v1/models/performance"),
 
-  // Smart Revision (Batch 6)
+  // Smart Revision (Batch 6 + Phase 10C Unit/Subject Scopes)
   generateRevision: (payload: {
     subject_id?: string;
     topic_id?: string;
     unit_number?: number;
     document_ids?: string[] | null;
+    scope?: "topic" | "unit" | "subject";
     mode: RevisionMode;
     force_refresh?: boolean;
   }) =>
@@ -381,6 +454,21 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  generateRevisionAsync: (payload: {
+    subject_id?: string;
+    topic_id?: string;
+    unit_number?: number;
+    document_ids?: string[] | null;
+    scope?: "topic" | "unit" | "subject";
+    mode: RevisionMode;
+    force_refresh?: boolean;
+  }) =>
+    request<BackgroundJobItem>("/api/v1/revision/generate/async", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getRevisionArtifact: (artifactId: string) =>
+    request<RevisionArtifact>(`/api/v1/revision/artifacts/${encodeURIComponent(artifactId)}`),
   listRevisionArtifacts: (subjectId?: string, topicId?: string) => {
     const qs = new URLSearchParams();
     if (subjectId) qs.set("subject_id", subjectId);

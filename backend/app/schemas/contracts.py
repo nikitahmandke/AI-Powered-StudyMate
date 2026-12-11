@@ -135,6 +135,8 @@ class SubjectCreateRequest(BaseModel):
     name: str = Field(min_length=2, max_length=150)
     code: str = Field(min_length=1, max_length=32)
     exam_date: Optional[date] = None
+    daily_hours_pref: Optional[float] = Field(default=None, ge=0.5, le=16.0)
+    notes: Optional[str] = Field(default=None, max_length=2000)
 
     @field_validator("code")
     @classmethod
@@ -145,6 +147,47 @@ class SubjectCreateRequest(BaseModel):
         return s
 
 
+class SubjectUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=150)
+    code: Optional[str] = Field(default=None, min_length=1, max_length=32)
+    exam_date: Optional[date] = None
+    clear_exam_date: bool = False
+    daily_hours_pref: Optional[float] = Field(default=None, ge=0.5, le=16.0)
+    notes: Optional[str] = Field(default=None, max_length=2000)
+    is_archived: Optional[bool] = None
+
+    @field_validator("code")
+    @classmethod
+    def _norm_code_opt(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        s = v.strip().upper()
+        if not s:
+            raise ValueError("Subject code cannot be blank.")
+        return s
+
+
+class SubjectImpactResponse(BaseModel):
+    subject_id: str
+    subject_name: str
+    documents_count: int = 0
+    syllabi_count: int = 0
+    topics_count: int = 0
+    study_tasks_count: int = 0
+    quizzes_count: int = 0
+    revision_artifacts_count: int = 0
+    chat_sessions_count: int = 0
+    mastery_records_count: int = 0
+
+
+class SubjectDeleteResponse(BaseModel):
+    deleted_subject_id: str
+    delete_materials: bool
+    affected_documents: int = 0
+    deleted_documents: int = 0
+    reassigned_unassigned_documents: int = 0
+
+
 class SubjectResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -152,10 +195,31 @@ class SubjectResponse(BaseModel):
     name: str
     code: str
     exam_date: Optional[date] = None
+    daily_hours_pref: Optional[float] = None
+    notes: Optional[str] = None
+    is_archived: bool = False
     created_at: datetime
     latest_syllabus_id: Optional[str] = None
     material_coverage_pct: float = 0.0
     topic_count: int = 0
+
+
+class SyllabusPreviewUnit(BaseModel):
+    unit_number: int
+    unit_title: str
+    topics: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SyllabusPreviewResponse(BaseModel):
+    subject_id: str
+    source_filename: str
+    has_existing_syllabus: bool = False
+    total_main_topics: int = 0
+    total_subtopics: int = 0
+    preserved_topics_count: int = 0
+    new_topics_count: int = 0
+    removed_topics_count: int = 0
+    units: list[SyllabusPreviewUnit] = Field(default_factory=list)
 
 
 class SyllabusTextUploadRequest(BaseModel):
@@ -573,6 +637,20 @@ class BackgroundJobResponse(BaseModel):
     updated_at: datetime
 
 
+class DocumentPatchRequest(BaseModel):
+    original_filename: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    subject_id: Optional[str] = None
+    update_subject: bool = False
+
+
+class DocumentDeleteResponse(BaseModel):
+    deleted_document_id: str
+    cancelled_jobs: int = 0
+    deleted_chunks: int = 0
+    removed_disk_file: bool = False
+    syllabi_marked_dirty: int = 0
+
+
 # ---------- Smart Revision (Batch 6) ----------
 
 
@@ -581,6 +659,7 @@ class RevisionGenerateRequest(BaseModel):
     topic_id: Optional[str] = None
     unit_number: Optional[int] = None
     document_ids: Optional[list[str]] = None
+    scope: Literal["topic", "unit", "subject"] = "topic"
     mode: Literal["keywords", "summary", "visual", "flashcards", "cheatsheet"] = "summary"
     force_refresh: bool = False
 

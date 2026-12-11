@@ -59,6 +59,9 @@ def ensure_schema_migrations(target_engine: Engine | None = None) -> None:
         ("document_chunks", "end_sec", "FLOAT"),
         ("document_chunks", "source_modality", "VARCHAR(32) DEFAULT 'text'"),
         ("document_chunks", "ocr_confidence", "FLOAT"),
+        ("subjects", "daily_hours_pref", "FLOAT"),
+        ("subjects", "notes", "TEXT"),
+        ("subjects", "is_archived", "BOOLEAN DEFAULT 0"),
     ]
     with eng.begin() as conn:
         for table_name, col_name, col_def in migrations:

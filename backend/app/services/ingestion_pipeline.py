@@ -52,7 +52,10 @@ def ingest_local_document(
     original_filename: Optional[str] = None,
     subject_id: Optional[str] = None,
     prefer_handwritten: bool = False,
-    progress_cb: Optional[Callable[[float, str], None]] = None,
+    ocr_mode: str = "fast",
+    page_start: Optional[int] = None,
+    page_end: Optional[int] = None,
+    progress_cb: Optional[Callable[..., None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> IngestionSummary:
     """Validate, extract, OCR, clean, chunk, classify, and persist a study document into SQLite."""
@@ -102,6 +105,9 @@ def ingest_local_document(
             file_path,
             vinfo.doc_format,
             prefer_handwritten=prefer_handwritten,
+            ocr_mode=ocr_mode,
+            page_start=page_start,
+            page_end=page_end,
             progress_cb=progress_cb,
             cancel_check=cancel_check,
         )
@@ -362,7 +368,7 @@ def reindex_user_documents(
         doc.classification_confidence = cls_res.confidence
         doc.ocr_used = extracted.ocr_used
         doc.ocr_avg_confidence = extracted.ocr_avg_confidence
-        if prefer_handwritten and doc.doc_format in {"image", "pdf"} and not doc.transcript_source:
+        if (doc.doc_format == "image") and not doc.transcript_source:
             doc.transcript_source = "ocr_handwritten"
         if extracted.ocr_line_details or extracted.page_or_slide_count:
             doc.media_meta_json = json.dumps(
@@ -386,9 +392,13 @@ def reindex_user_documents(
             }
         )
 
-    # Mark syllabi dirty if schema supports it (populated in Batch 2)
-    if reindexed and hasattr(Syllabus, "coverage_dirty"):
-        db.query(Syllabus).filter(Syllabus.user_id == user_id).update({"coverage_dirty": True})
+    # Mark syllabi dirty and invalidate cached revision artifacts when materials change
+    if reindexed:
+        from app.services.revision_service import invalidate_revision_cache
+
+        if hasattr(Syllabus, "coverage_dirty"):
+            db.query(Syllabus).filter(Syllabus.user_id == user_id).update({"coverage_dirty": True})
+        invalidate_revision_cache(db, user_id)
         db.commit()
 
     return {"reindexed_count": len(reindexed), "skipped_count": len(skipped), "reindexed": reindexed, "skipped": skipped}
@@ -492,9 +502,12 @@ def update_document_extracted_text_and_reindex(
     db.commit()
 
     idx_res = index_document_chunks(db, vector_store, doc.id, user_id)
+    from app.services.revision_service import invalidate_revision_cache
+
     if hasattr(Syllabus, "coverage_dirty"):
         db.query(Syllabus).filter(Syllabus.user_id == user_id).update({"coverage_dirty": True})
-        db.commit()
+    invalidate_revision_cache(db, user_id, subject_id=doc.subject_id)
+    db.commit()
 
     return {
         "document_id": doc.id,

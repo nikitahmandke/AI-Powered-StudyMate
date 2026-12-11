@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
+  Archive,
   BookOpen,
   Check,
   ChevronDown,
   ChevronRight,
   Edit3,
+  Eye,
   FileCheck2,
   GitMerge,
   Loader2,
@@ -17,7 +19,14 @@ import {
 import { api, ApiError } from "../api/client";
 import CitationPreviewModal, { type CitationPreviewTarget } from "../components/CitationPreviewModal";
 import { CompletionBar, CoverageBadge, MasteryBadge } from "../components/MetricBadges";
-import type { SubjectItem, SyllabusCoverageResponse, SyllabusTopicDetail, SyllabusUnitGroup } from "../types/api";
+import type {
+  SubjectImpactResponse,
+  SubjectItem,
+  SyllabusCoverageResponse,
+  SyllabusPreviewResponse,
+  SyllabusTopicDetail,
+  SyllabusUnitGroup,
+} from "../types/api";
 
 export default function SyllabusPage() {
   const [subjects, setSubjects] = useState<SubjectItem[]>([]);
@@ -41,19 +50,37 @@ export default function SyllabusPage() {
   const [examDate, setExamDate] = useState("");
   const [creatingSubj, setCreatingSubj] = useState(false);
 
-  // Syllabus text / file form
+  // Syllabus text / file form & Preview
   const [rawText, setRawText] = useState("");
   const [sylFile, setSylFile] = useState<File | null>(null);
   const [uploadingSyl, setUploadingSyl] = useState(false);
+  const [sylPreview, setSylPreview] = useState<{ mode: "text" | "file"; data: SyllabusPreviewResponse } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Subject Edit / Archive / Delete states
+  const [showArchived, setShowArchived] = useState(false);
+  const [editingSubject, setEditingSubject] = useState<SubjectItem | null>(null);
+  const [subjEditName, setSubjEditName] = useState("");
+  const [subjEditCode, setSubjEditCode] = useState("");
+  const [subjEditExam, setSubjEditExam] = useState("");
+  const [subjClearExam, setSubjClearExam] = useState(false);
+  const [subjEditHours, setSubjEditHours] = useState("");
+  const [subjEditNotes, setSubjEditNotes] = useState("");
+  const [savingSubject, setSavingSubject] = useState(false);
+
+  const [deletingSubject, setDeletingSubject] = useState<SubjectItem | null>(null);
+  const [deleteImpact, setDeleteImpact] = useState<SubjectImpactResponse | null>(null);
+  const [deleteMaterialsAlso, setDeleteMaterialsAlso] = useState(false);
+  const [deletingSubjLoading, setDeletingSubjLoading] = useState(false);
 
   const loadSubjects = useCallback(
     async (pickId?: string) => {
       try {
-        const list = await api.listSubjects();
+        const list = await api.listSubjects(showArchived);
         setSubjects(list);
-        const target = pickId || selectedId || list[0]?.id || "";
+        const validCurrent = list.some((s) => s.id === selectedId) ? selectedId : "";
+        const target = pickId || validCurrent || list[0]?.id || "";
         setSelectedId(target);
       } catch (err) {
         setError(err instanceof ApiError ? err.message : "Failed to load subjects.");
@@ -61,7 +88,7 @@ export default function SyllabusPage() {
         setLoading(false);
       }
     },
-    [selectedId]
+    [selectedId, showArchived]
   );
 
   const loadCoverage = useCallback(async (subjectId: string, forceRefresh = false) => {
@@ -228,6 +255,116 @@ export default function SyllabusPage() {
     }
   };
 
+  const openEditSubject = (s: SubjectItem) => {
+    setEditingSubject(s);
+    setSubjEditName(s.name);
+    setSubjEditCode(s.code);
+    setSubjEditExam(s.exam_date ?? "");
+    setSubjClearExam(false);
+    setSubjEditHours(s.daily_hours_pref != null ? String(s.daily_hours_pref) : "");
+    setSubjEditNotes(s.notes ?? "");
+  };
+
+  const handleSaveSubject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingSubject) return;
+    setSavingSubject(true);
+    setError(null);
+    try {
+      const updated = await api.updateSubject(editingSubject.id, {
+        name: subjEditName.trim(),
+        code: subjEditCode.trim(),
+        exam_date: subjClearExam ? null : subjEditExam || null,
+        clear_exam_date: subjClearExam,
+        daily_hours_pref: subjEditHours ? Number(subjEditHours) : undefined,
+        notes: subjEditNotes,
+      });
+      setEditingSubject(null);
+      setNotice(`Updated subject ${updated.code} — ${updated.name}.`);
+      await loadSubjects(updated.id);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not update subject.");
+    } finally {
+      setSavingSubject(false);
+    }
+  };
+
+  const handleToggleArchive = async (s: SubjectItem) => {
+    setError(null);
+    try {
+      const nextArch = !Boolean(s.is_archived);
+      await api.updateSubject(s.id, { is_archived: nextArch });
+      setNotice(`${s.code} ${nextArch ? "archived" : "restored from archive"}.`);
+      await loadSubjects(nextArch && selectedId === s.id && !showArchived ? "" : s.id);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not update archive status.");
+    }
+  };
+
+  const openDeleteSubject = async (s: SubjectItem) => {
+    setDeletingSubject(s);
+    setDeleteImpact(null);
+    setDeleteMaterialsAlso(false);
+    try {
+      const imp = await api.getSubjectImpact(s.id);
+      setDeleteImpact(imp);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not inspect subject dependencies.");
+    }
+  };
+
+  const handleConfirmDeleteSubject = async () => {
+    if (!deletingSubject) return;
+    setDeletingSubjLoading(true);
+    setError(null);
+    try {
+      const res = await api.deleteSubject(deletingSubject.id, deleteMaterialsAlso);
+      setDeletingSubject(null);
+      setDeleteImpact(null);
+      setNotice(
+        `Deleted subject ${deletingSubject.code}. ${
+          res.delete_materials
+            ? `${res.affected_documents} associated material(s) deleted.`
+            : `${res.affected_documents} associated material(s) retained as unassigned.`
+        }`
+      );
+      setCoverage(null);
+      await loadSubjects("");
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Failed to delete subject.");
+    } finally {
+      setDeletingSubjLoading(false);
+    }
+  };
+
+  const handlePreviewSyllabus = async (kind: "text" | "file") => {
+    if (!selectedId) return;
+    setError(null);
+    setUploadingSyl(true);
+    try {
+      const data =
+        kind === "text"
+          ? await api.previewSyllabusText(selectedId, { source_filename: "syllabus_paste.txt", raw_text: rawText })
+          : await api.previewSyllabusFile(selectedId, sylFile!);
+      setSylPreview({ mode: kind, data });
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Syllabus preview failed.");
+    } finally {
+      setUploadingSyl(false);
+    }
+  };
+
+  const handleApplyPreviewedSyllabus = async () => {
+    if (!sylPreview) return;
+    const mode = sylPreview.mode;
+    setSylPreview(null);
+    if (mode === "text") {
+      await handleUploadText({ preventDefault: () => {} } as React.FormEvent);
+    } else {
+      await handleUploadFile();
+    }
+  };
+
   const toggleUnit = (uNum: number) => {
     setExpandedUnits((prev) => ({ ...prev, [uNum]: !prev[uNum] }));
   };
@@ -328,7 +465,18 @@ export default function SyllabusPage() {
           </form>
 
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-            <h2 className="mb-3 text-sm font-bold text-slate-900">Your Subjects ({subjects.length})</h2>
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h2 className="text-sm font-bold text-slate-900">Your Subjects ({subjects.length})</h2>
+              <label className="flex cursor-pointer items-center gap-1 text-[11px] text-slate-500">
+                <input
+                  type="checkbox"
+                  checked={showArchived}
+                  onChange={(e) => setShowArchived(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600"
+                />
+                Show archived
+              </label>
+            </div>
             {loading ? (
               <p className="text-xs text-slate-500">Loading...</p>
             ) : subjects.length === 0 ? (
@@ -336,25 +484,66 @@ export default function SyllabusPage() {
             ) : (
               <div className="space-y-2">
                 {subjects.map((s) => (
-                  <button
+                  <div
                     key={s.id}
                     onClick={() => setSelectedId(s.id)}
-                    className={`flex w-full items-center justify-between rounded-lg border px-3 py-2.5 text-left text-xs transition ${
+                    className={`cursor-pointer rounded-lg border px-3 py-2.5 text-left text-xs transition ${
                       selectedId === s.id
                         ? "border-indigo-500 bg-indigo-50 text-indigo-950"
                         : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
                     }`}
                   >
-                    <div>
-                      <p className="font-bold">
-                        {s.code} — {s.name}
-                      </p>
-                      <p className="text-[11px] text-slate-500">
-                        {s.topic_count} topics {s.exam_date ? `• Exam: ${s.exam_date}` : ""}
-                      </p>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate font-bold">
+                          {s.code} — {s.name}
+                          {s.is_archived && (
+                            <span className="ml-1.5 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                              Archived
+                            </span>
+                          )}
+                        </p>
+                        <p className="text-[11px] text-slate-500">
+                          {s.topic_count} topics
+                          {s.exam_date ? ` • Exam: ${s.exam_date}` : ""}
+                          {s.daily_hours_pref ? ` • ${s.daily_hours_pref}h/day` : ""}
+                        </p>
+                      </div>
+                      <span className="font-mono font-semibold text-sky-700">{s.material_coverage_pct.toFixed(0)}%</span>
                     </div>
-                    <span className="font-mono font-semibold text-sky-700">{s.material_coverage_pct.toFixed(0)}%</span>
-                  </button>
+                    <div className="mt-2 flex items-center justify-end gap-1.5 border-t border-slate-100 pt-1.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openEditSubject(s);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-600 hover:border-indigo-300 hover:text-indigo-700"
+                      >
+                        <Edit3 className="h-3 w-3" /> Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleArchive(s);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-600 hover:border-amber-300 hover:text-amber-700"
+                      >
+                        <Archive className="h-3 w-3" /> {s.is_archived ? "Restore" : "Archive"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void openDeleteSubject(s);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-rose-200 bg-white px-2 py-0.5 font-medium text-rose-600 hover:bg-rose-50"
+                      >
+                        <Trash2 className="h-3 w-3" /> Delete
+                      </button>
+                    </div>
+                  </div>
                 ))}
               </div>
             )}
@@ -380,22 +569,40 @@ export default function SyllabusPage() {
                     className="w-full rounded-lg border border-slate-300 p-3 font-mono text-xs focus:border-indigo-500 focus:outline-none"
                   />
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                    <button
-                      type="submit"
-                      disabled={uploadingSyl}
-                      className="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-                    >
-                      {uploadingSyl && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                      Parse Pasted Syllabus
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={uploadingSyl || rawText.trim().length < 10}
+                        onClick={() => void handlePreviewSyllabus("text")}
+                        className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+                      >
+                        <Eye className="h-3.5 w-3.5" /> Preview Parse
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={uploadingSyl}
+                        className="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {uploadingSyl && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        Parse &amp; Apply Text
+                      </button>
+                    </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <input
                         type="file"
                         accept=".pdf,.docx,.txt"
                         onChange={(e) => setSylFile(e.target.files?.[0] ?? null)}
                         className="text-xs text-slate-600 file:mr-2 file:rounded-md file:border-0 file:bg-slate-100 file:px-2.5 file:py-1 file:text-xs file:font-semibold"
                       />
+                      <button
+                        type="button"
+                        disabled={!sylFile || uploadingSyl}
+                        onClick={() => void handlePreviewSyllabus("file")}
+                        className="rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+                      >
+                        Preview File
+                      </button>
                       <button
                         type="button"
                         disabled={!sylFile || uploadingSyl}
@@ -740,6 +947,245 @@ export default function SyllabusPage() {
       )}
 
       <CitationPreviewModal target={previewTarget} onClose={() => setPreviewTarget(null)} />
+
+      {/* Edit Subject Modal */}
+      {editingSubject && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <form onSubmit={handleSaveSubject} className="w-full max-w-md space-y-3 rounded-xl bg-white p-5 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">Edit Subject Metadata</h3>
+              <button type="button" onClick={() => setEditingSubject(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Subject Name</label>
+              <input
+                type="text"
+                required
+                value={subjEditName}
+                onChange={(e) => setSubjEditName(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Subject Code</label>
+                <input
+                  type="text"
+                  required
+                  value={subjEditCode}
+                  onChange={(e) => setSubjEditCode(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs uppercase"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">Daily Hours Pref</label>
+                <input
+                  type="number"
+                  min={0.5}
+                  max={16}
+                  step={0.5}
+                  placeholder="e.g. 2.5"
+                  value={subjEditHours}
+                  onChange={(e) => setSubjEditHours(e.target.value)}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <label className="text-xs font-medium text-slate-600">Exam Date</label>
+                <label className="flex items-center gap-1 text-[11px] text-slate-500">
+                  <input
+                    type="checkbox"
+                    checked={subjClearExam}
+                    onChange={(e) => setSubjClearExam(e.target.checked)}
+                    className="rounded border-slate-300"
+                  />
+                  Clear exam date
+                </label>
+              </div>
+              <input
+                type="date"
+                disabled={subjClearExam}
+                value={subjEditExam}
+                onChange={(e) => setSubjEditExam(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs disabled:bg-slate-50"
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-600">Study Preferences / Notes</label>
+              <textarea
+                rows={2}
+                value={subjEditNotes}
+                onChange={(e) => setSubjEditNotes(e.target.value)}
+                placeholder="Focus areas, reference textbook, exam weightage..."
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setEditingSubject(null)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingSubject}
+                className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                <Check className="h-3.5 w-3.5" /> {savingSubject ? "Saving..." : "Save Changes"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Delete Subject Confirmation Modal */}
+      {deletingSubject && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md space-y-3 rounded-xl bg-white p-5 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-rose-700">
+                Delete Subject &ldquo;{deletingSubject.code} — {deletingSubject.name}&rdquo;?
+              </h3>
+              <button type="button" onClick={() => setDeletingSubject(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {deleteImpact ? (
+              <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+                <p className="font-semibold text-slate-900">Associated records that will be affected:</p>
+                <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                  <span>Materials: <strong>{deleteImpact.documents_count}</strong></span>
+                  <span>Syllabi: <strong>{deleteImpact.syllabi_count}</strong></span>
+                  <span>Topics: <strong>{deleteImpact.topics_count}</strong></span>
+                  <span>Study Tasks: <strong>{deleteImpact.study_tasks_count}</strong></span>
+                  <span>Revision Packs: <strong>{deleteImpact.revision_artifacts_count}</strong></span>
+                  <span>Mastery Records: <strong>{deleteImpact.mastery_records_count}</strong></span>
+                  <span>Quizzes Linked: <strong>{deleteImpact.quizzes_count}</strong></span>
+                  <span>Chat Sessions: <strong>{deleteImpact.chat_sessions_count}</strong></span>
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-500">Checking affected records...</p>
+            )}
+
+            <div className="space-y-2 rounded-lg border border-slate-200 p-3 text-xs">
+              <p className="font-semibold text-slate-800">What should happen to uploaded materials?</p>
+              <label className="flex cursor-pointer items-center gap-2 text-slate-700">
+                <input
+                  type="radio"
+                  name="delMats"
+                  checked={!deleteMaterialsAlso}
+                  onChange={() => setDeleteMaterialsAlso(false)}
+                />
+                Retain materials as unassigned (recommended)
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-rose-700">
+                <input
+                  type="radio"
+                  name="delMats"
+                  checked={deleteMaterialsAlso}
+                  onChange={() => setDeleteMaterialsAlso(true)}
+                />
+                Permanently delete associated materials &amp; vector chunks too
+              </label>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setDeletingSubject(null)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingSubjLoading}
+                onClick={() => void handleConfirmDeleteSubject()}
+                className="rounded-lg bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {deletingSubjLoading ? "Deleting..." : "Confirm Delete Subject"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Syllabus Preview & Progress Preservation Confirmation Modal */}
+      {sylPreview && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl bg-white shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Syllabus Parse Preview — {sylPreview.data.source_filename}</h3>
+                <p className="text-[11px] text-slate-500">
+                  {sylPreview.data.units.length} Unit(s) • {sylPreview.data.total_main_topics} Main Topics •{" "}
+                  {sylPreview.data.total_subtopics} Subtopics
+                  {sylPreview.data.has_existing_syllabus
+                    ? ` • Preserving ${sylPreview.data.preserved_topics_count} existing topic(s), +${sylPreview.data.new_topics_count} new, -${sylPreview.data.removed_topics_count} removed`
+                    : ""}
+                </p>
+              </div>
+              <button type="button" onClick={() => setSylPreview(null)} className="text-slate-400 hover:text-slate-700">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 space-y-2.5 overflow-y-auto p-5 text-xs">
+              {sylPreview.data.units.map((u) => (
+                <div key={u.unit_number} className="rounded-lg border border-slate-200 p-3">
+                  <p className="font-bold text-slate-900">
+                    Unit {u.unit_number}: {u.unit_title}
+                  </p>
+                  <ul className="mt-1.5 space-y-1 pl-4">
+                    {u.topics.map((t, idx) => (
+                      <li key={idx}>
+                        <span className="font-medium text-slate-800">{t.topic_title}</span>{" "}
+                        {sylPreview.data.has_existing_syllabus && (
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                              t.preserved ? "bg-emerald-100 text-emerald-700" : "bg-sky-100 text-sky-700"
+                            }`}
+                          >
+                            {t.preserved ? "progress preserved" : "new"}
+                          </span>
+                        )}
+                        {t.subtopics.length > 0 && (
+                          <p className="text-[11px] text-slate-500">
+                            Subtopics: {t.subtopics.map((st) => st.topic_title).join(", ")}
+                          </p>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-3">
+              <button
+                type="button"
+                onClick={() => setSylPreview(null)}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs text-slate-600"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleApplyPreviewedSyllabus()}
+                className="rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+              >
+                Confirm &amp; Apply Syllabus
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

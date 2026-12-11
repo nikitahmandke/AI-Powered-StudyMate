@@ -23,8 +23,10 @@ from app.core.security import get_current_user
 from app.db.models import BackgroundJob, Document, DocumentChunk, DuplicateGroup, Subject, Syllabus, User
 from app.db.session import get_db
 from app.schemas.contracts import (
+    DocumentDeleteResponse,
     DocumentExtractedTextPatchRequest,
     DocumentExtractedTextResponse,
+    DocumentPatchRequest,
     DocumentResponse,
     DocumentUploadAcceptedResponse,
     DuplicateDecisionRequest,
@@ -80,12 +82,17 @@ async def upload_document(
     subject_id: str | None = Form(default=None),
     syllabus_id: str | None = Form(default=None),
     prefer_handwritten: bool = Form(default=False),
+    ocr_mode: str = Form(default="fast"),
+    page_start: int | None = Form(default=None, ge=1),
+    page_end: int | None = Form(default=None, ge=1),
     auto_generate_quiz: bool = Form(default=False),
     daily_hours: float = Form(default=2.0, ge=0.5, le=16.0),
     background: bool = Form(default=True),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DocumentUploadAcceptedResponse:
+    if page_start is not None and page_end is not None and page_start > page_end:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="page_start must be <= page_end.")
     if subject_id:
         subj = db.get(Subject, subject_id)
         if subj is None or subj.user_id != current_user.id:
@@ -111,6 +118,9 @@ async def upload_document(
         "subject_id": subject_id,
         "syllabus_id": syllabus_id,
         "prefer_handwritten": prefer_handwritten,
+        "ocr_mode": "accurate" if ocr_mode.strip().lower() == "accurate" else "fast",
+        "page_start": page_start,
+        "page_end": page_end,
         "auto_generate_quiz": auto_generate_quiz,
         "daily_hours": daily_hours,
         "hop_count": 0,
@@ -322,11 +332,16 @@ async def upload_handwritten_batch(
     title: str | None = Form(default=None),
     subject_id: str | None = Form(default=None),
     syllabus_id: str | None = Form(default=None),
+    ocr_mode: str = Form(default="fast"),
+    page_start: int | None = Form(default=None, ge=1),
+    page_end: int | None = Form(default=None, ge=1),
     daily_hours: float = Form(default=2.0, ge=0.5, le=16.0),
     background: bool = Form(default=True),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DocumentUploadAcceptedResponse:
+    if page_start is not None and page_end is not None and page_start > page_end:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="page_start must be <= page_end.")
     if not files or len(files) > 25:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Upload between 1 and 25 handwritten note pages.")
     if subject_id:
@@ -378,6 +393,9 @@ async def upload_handwritten_batch(
         "subject_id": subject_id,
         "syllabus_id": syllabus_id,
         "prefer_handwritten": True,
+        "ocr_mode": "accurate" if ocr_mode.strip().lower() == "accurate" else "fast",
+        "page_start": page_start,
+        "page_end": page_end,
         "auto_generate_quiz": False,
         "daily_hours": daily_hours,
         "hop_count": 0,
@@ -587,3 +605,76 @@ def reindex_documents_endpoint(
         user_id=current_user.id,
         doc_ids=payload.doc_ids if payload else None,
     )
+
+
+@router.patch(
+    "/{doc_id}",
+    response_model=DocumentResponse,
+    summary="Rename an uploaded material or reassign it to another subject",
+)
+def patch_document_endpoint(
+    doc_id: str,
+    payload: DocumentPatchRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DocumentResponse:
+    from app.services.material_service import patch_user_document
+
+    vstore = get_vector_store(request)
+    try:
+        doc = patch_user_document(
+            db=db,
+            vector_store=vstore,
+            user_id=current_user.id,
+            doc_id=doc_id,
+            original_filename=payload.original_filename,
+            subject_id=payload.subject_id,
+            update_subject=payload.update_subject,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return _doc_to_response(db, doc)
+
+
+@router.post(
+    "/{doc_id}/reprocess",
+    dependencies=[Depends(rate_limit_dependency("ai_heavy", 20))],
+    summary="Reprocess and reindex a single material safely without re-uploading",
+)
+def reprocess_single_document(
+    doc_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.services.ingestion_pipeline import reindex_user_documents
+
+    doc = db.get(Document, doc_id)
+    if doc is None or doc.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Document not found.")
+    vstore = get_vector_store(request)
+    return reindex_user_documents(db=db, vector_store=vstore, user_id=current_user.id, doc_ids=[doc_id])
+
+
+@router.delete(
+    "/{doc_id}",
+    response_model=DocumentDeleteResponse,
+    summary="Safely delete a material, cancel active jobs, purge vectors, and refresh coverage",
+)
+def delete_document_endpoint(
+    doc_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DocumentDeleteResponse:
+    from app.services.material_service import delete_user_document
+
+    vstore = get_vector_store(request)
+    try:
+        res = delete_user_document(db=db, vector_store=vstore, user_id=current_user.id, doc_id=doc_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return DocumentDeleteResponse(**res)

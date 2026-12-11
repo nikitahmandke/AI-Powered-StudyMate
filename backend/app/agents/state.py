@@ -43,6 +43,9 @@ class StudyMateState(TypedDict, total=False):
     subject_id: str | None
     syllabus_id: str | None
     prefer_handwritten: bool
+    ocr_mode: str
+    page_start: int | None
+    page_end: int | None
     daily_hours: float
     horizon_days: int
     unit_numbers: list[int] | None

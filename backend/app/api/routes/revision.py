@@ -3,20 +3,22 @@
 from __future__ import annotations
 
 import json
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_vector_store
+from app.api.deps import get_session_factory, get_vector_store, get_vector_store_factory
 from app.core.security import get_current_user
 from app.db.chroma_client import StudyMateVectorStore
 from app.db.models import Document, FlashcardReview, RevisionArtifact, User
 from app.db.session import get_db
 from app.schemas.contracts import (
+    BackgroundJobResponse,
     FlashcardReviewRequest,
     FlashcardReviewResponse,
     RevisionArtifactResponse,
     RevisionGenerateRequest,
 )
+from app.services.job_manager import get_job_manager
 from app.services.revision_service import (
     _attach_review_states,
     generate_or_get_revision,
@@ -37,7 +39,7 @@ def _to_response(db: Session, user_id: str, art: RevisionArtifact) -> RevisionAr
         subject_id=art.subject_id,
         topic_id=art.topic_id,
         mode=art.mode,
-        concept_title=art.concept_title,
+        concept_title=str(content.get("display_title") or art.concept_title),
         insufficient_evidence=art.insufficient_evidence,
         message=msg,
         content=content,
@@ -72,9 +74,68 @@ def generate_revision(
         topic_id=payload.topic_id,
         unit_number=payload.unit_number,
         document_ids=valid_doc_ids,
+        scope=payload.scope,
         mode=payload.mode,
         force_refresh=payload.force_refresh,
     )
+    return _to_response(db, current_user.id, art)
+
+
+@router.post(
+    "/generate/async",
+    response_model=BackgroundJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Queue Unit or Subject Smart Revision generation with SSE progress",
+)
+def generate_revision_async(
+    payload: RevisionGenerateRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> BackgroundJobResponse:
+    valid_doc_ids: list[str] | None = None
+    if payload.document_ids:
+        owned = (
+            db.query(Document.id)
+            .filter(Document.user_id == current_user.id, Document.id.in_(payload.document_ids))
+            .all()
+        )
+        valid_doc_ids = [r[0] for r in owned]
+        if not valid_doc_ids:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Selected source documents not found.")
+
+    req_data = payload.model_dump()
+    req_data["document_ids"] = valid_doc_ids
+    job = get_job_manager().submit_revision_job(
+        db=db,
+        user_id=current_user.id,
+        payload=req_data,
+        session_factory=get_session_factory(request),
+        vector_store_factory=get_vector_store_factory(request),
+    )
+    return BackgroundJobResponse(
+        id=job.id,
+        job_type=job.job_type,
+        status=job.status,
+        progress_pct=job.progress_pct,
+        current_step=job.current_step,
+        thread_id=job.thread_id,
+        result=None,
+        error_message=job.error_message,
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+    )
+
+
+@router.get("/artifacts/{artifact_id}", response_model=RevisionArtifactResponse, summary="Fetch one Smart Revision artifact by ID")
+def get_revision_artifact(
+    artifact_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RevisionArtifactResponse:
+    art = db.get(RevisionArtifact, artifact_id)
+    if art is None or art.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Revision artifact not found.")
     return _to_response(db, current_user.id, art)
 
 

@@ -685,6 +685,389 @@ def _attach_review_states(
     return {**content, "cards": enriched}
 
 
+def _build_mode_payload(
+    mode: str,
+    concept_title: str,
+    child_topics: list[SyllabusTopic],
+    contexts: list[dict[str, str]],
+) -> tuple[dict[str, Any], list[str]]:
+    if mode == "keywords":
+        return _build_keywords_content(concept_title, contexts)
+    if mode == "visual":
+        return _build_visual_content(concept_title, child_topics, contexts)
+    if mode == "flashcards":
+        return _build_flashcards_content(concept_title, contexts)
+    if mode == "cheatsheet":
+        return _build_cheatsheet_content(concept_title, child_topics, contexts)
+    return _build_summary_content(concept_title, child_topics, contexts)
+
+
+def _build_revision_questions(
+    concept_title: str,
+    contexts: list[dict[str, str]],
+    seen_q_norms: list[str],
+    max_q: int = 3,
+) -> list[dict[str, str]]:
+    """Build concise, grounded important revision questions from extracted educational facts."""
+    full_txt = "\n".join(c["text"] for c in contexts)
+    facts = _extract_key_facts(full_txt, concept_title)
+    out: list[dict[str, str]] = []
+    for f in facts:
+        term = f["term"].strip()
+        defn = (f.get("full_sentence") or f["definition"]).strip()
+        if len(term) < 3 or len(defn) < 20:
+            continue
+        q_text = f"Explain {term} and its role in {concept_title}." if term.lower() != concept_title.lower() else f"Define {term} with key characteristics."
+        if _is_near_duplicate(q_text, seen_q_norms, thresh=0.78):
+            continue
+        seen_q_norms.append(q_text)
+        cit = f.get("citation") or ""
+        if not cit and contexts:
+            low_defn = defn.lower()[:60]
+            cit = next((c["citation"] for c in contexts if low_defn and low_defn in c["text"].lower()), contexts[0]["citation"])
+        out.append(
+            {
+                "question": q_text,
+                "answer": defn[:260],
+                "citation": cit,
+            }
+        )
+        if len(out) >= max_q:
+            break
+    if not out and contexts:
+        bullets, _ = _extract_bullets_and_rows(contexts)
+        if bullets:
+            q_text = f"Summarize the key mechanism or workflow of {concept_title}."
+            if not _is_near_duplicate(q_text, seen_q_norms, thresh=0.78):
+                seen_q_norms.append(q_text)
+                out.append(
+                    {
+                        "question": q_text,
+                        "answer": bullets[0]["text"][:260],
+                        "citation": bullets[0]["citation"],
+                    }
+                )
+    return out
+
+
+def invalidate_revision_cache(
+    db: Session,
+    user_id: str,
+    subject_id: str | None = None,
+    topic_ids: list[str] | None = None,
+) -> int:
+    """Invalidate cached RevisionArtifact records when materials or syllabi change."""
+    q = db.query(RevisionArtifact).filter(RevisionArtifact.user_id == user_id)
+    if topic_ids:
+        if subject_id:
+            q = q.filter((RevisionArtifact.topic_id.in_(topic_ids)) | (RevisionArtifact.subject_id == subject_id))
+        else:
+            q = q.filter(RevisionArtifact.topic_id.in_(topic_ids))
+    elif subject_id:
+        q = q.filter(RevisionArtifact.subject_id == subject_id)
+    deleted = q.delete(synchronize_session=False)
+    return int(deleted or 0)
+
+
+def _dedupe_topic_payload(
+    mode: str,
+    payload: dict[str, Any],
+    seen_terms: list[str],
+    seen_cards: list[str],
+    seen_points: list[str],
+) -> dict[str, Any]:
+    """Remove duplicate definitions, points, or flashcards across unit/subject topics."""
+    if mode == "keywords":
+        terms = []
+        for t in payload.get("terms", []):
+            key = f"{t.get('term', '')}"
+            if key and not _is_near_duplicate(key, seen_terms, thresh=0.84):
+                seen_terms.append(key)
+                terms.append(t)
+        pts = []
+        for p in payload.get("essential_points", []):
+            pt = p.get("point", "")
+            if pt and not _is_near_duplicate(pt, seen_points, thresh=0.78):
+                seen_points.append(pt)
+                pts.append(p)
+        return {**payload, "terms": terms, "essential_points": pts}
+    if mode == "flashcards":
+        cards = []
+        for c in payload.get("cards", []):
+            front = c.get("front", "")
+            if front and not _is_near_duplicate(front, seen_cards, thresh=0.80):
+                seen_cards.append(front)
+                cards.append(c)
+        return {**payload, "cards": cards}
+    if mode == "cheatsheet":
+        terms = []
+        for t in payload.get("must_know_terms", []):
+            key = f"{t.get('term', '')}"
+            if key and not _is_near_duplicate(key, seen_terms, thresh=0.84):
+                seen_terms.append(key)
+                terms.append(t)
+        chk = []
+        for p in payload.get("exam_checklist", []):
+            if p and not _is_near_duplicate(p, seen_points, thresh=0.78):
+                seen_points.append(p)
+                chk.append(p)
+        return {**payload, "must_know_terms": terms, "exam_checklist": chk}
+    return payload
+
+
+def _build_scoped_unit_or_subject_revision(
+    db: Session,
+    vector_store: StudyMateVectorStore,
+    user_id: str,
+    subject_id: str | None,
+    unit_number: int | None,
+    clean_doc_ids: list[str],
+    scope: str,
+    mode: str,
+    progress_cb: Any | None = None,
+) -> tuple[str, dict[str, Any], list[str], bool]:
+    """Build hierarchical Unit-level or Subject-level grounded Smart Revision bundle."""
+    subj = db.get(Subject, subject_id) if subject_id else None
+    if subj is not None and subj.user_id != user_id:
+        subj = None
+    subj_name = subj.name if subj else "Selected Materials"
+
+    latest_syl = None
+    if subj is not None:
+        latest_syl = (
+            db.query(Syllabus)
+            .filter(Syllabus.user_id == user_id, Syllabus.subject_id == subj.id)
+            .order_by(Syllabus.parsed_at.desc())
+            .first()
+        )
+
+    all_topics: list[SyllabusTopic] = []
+    if latest_syl is not None:
+        tq = db.query(SyllabusTopic).filter(SyllabusTopic.syllabus_id == latest_syl.id)
+        if scope == "unit" and unit_number is not None:
+            tq = tq.filter(SyllabusTopic.unit_number == unit_number)
+        all_topics = tq.order_by(SyllabusTopic.unit_number.asc(), SyllabusTopic.order_index.asc()).all()
+
+    main_topics = [t for t in all_topics if t.node_level == "topic" or not t.parent_topic_id]
+    children_by_parent: dict[str, list[SyllabusTopic]] = {}
+    for t in all_topics:
+        if t.parent_topic_id:
+            children_by_parent.setdefault(t.parent_topic_id, []).append(t)
+
+    seen_terms: list[str] = []
+    seen_cards: list[str] = []
+    seen_points: list[str] = []
+    seen_questions: list[str] = []
+    all_citations: list[str] = []
+    unified_cards: list[dict[str, Any]] = []
+    missing_topics: list[dict[str, Any]] = []
+    units_out: list[dict[str, Any]] = []
+
+    if scope == "unit" and unit_number is not None:
+        u_title = main_topics[0].unit_title if main_topics else f"Unit {unit_number}"
+        concept_title = f"{subj_name} — Unit {unit_number}: {u_title}"
+    else:
+        concept_title = f"{subj_name} — Complete Subject Revision"
+
+    # Fallback when no syllabus topics exist yet (build per uploaded document in scope)
+    if not main_topics:
+        from app.db.models import Document
+
+        dq = db.query(Document).filter(Document.user_id == user_id, Document.status.in_(["indexed", "completed", "approved"]))
+        if clean_doc_ids:
+            dq = dq.filter(Document.id.in_(clean_doc_ids))
+        elif subj is not None:
+            dq = dq.filter(Document.subject_id == subj.id)
+        docs = dq.order_by(Document.created_at.asc()).limit(12).all()
+        if not docs:
+            return (
+                concept_title,
+                {
+                    "scope": scope,
+                    "concept_title": concept_title,
+                    "message": f"Insufficient uploaded study materials for '{concept_title}'. Upload relevant notes or parse a syllabus first.",
+                },
+                [],
+                True,
+            )
+
+        topic_entries: list[dict[str, Any]] = []
+        for idx, doc in enumerate(docs):
+            if progress_cb:
+                progress_cb(round(10 + 80 * (idx + 1) / len(docs), 1), f"revising_material_{idx + 1}_of_{len(docs)}")
+            chunks = (
+                db.query(DocumentChunk)
+                .filter(DocumentChunk.document_id == doc.id, DocumentChunk.user_id == user_id)
+                .order_by(DocumentChunk.chunk_index.asc())
+                .limit(8)
+                .all()
+            )
+            ctxs = [
+                {"text": _sanitize_context(ch.text_content), "citation": f"{doc.original_filename}, {build_chunk_ref_label(ch, doc.doc_format)}"}
+                for ch in chunks
+                if len(_sanitize_context(ch.text_content)) >= 35
+            ]
+            if not ctxs:
+                continue
+            raw_payload, cits = _build_mode_payload(mode, doc.original_filename, [], ctxs)
+            payload = _dedupe_topic_payload(mode, raw_payload, seen_terms, seen_cards, seen_points)
+            rev_qs = _build_revision_questions(doc.original_filename, ctxs, seen_questions, max_q=2)
+            for c in cits:
+                if c not in all_citations:
+                    all_citations.append(c)
+            if mode == "flashcards":
+                for card in payload.get("cards", []):
+                    unified_cards.append({**card, "topic_id": None, "topic_title": doc.original_filename, "unit_number": 1})
+            topic_entries.append(
+                {
+                    "topic_id": None,
+                    "topic_title": doc.original_filename,
+                    "subtopics": [],
+                    "insufficient_evidence": False,
+                    "data": payload,
+                    "revision_questions": rev_qs,
+                    "citations": cits,
+                }
+            )
+        if not topic_entries:
+            return (
+                concept_title,
+                {"scope": scope, "concept_title": concept_title, "message": "No readable text chunks available in selected materials."},
+                [],
+                True,
+            )
+        units_out.append(
+            {
+                "unit_number": 1,
+                "unit_title": f"{subj_name} Materials",
+                "supported_count": len(topic_entries),
+                "missing_count": 0,
+                "topics": topic_entries,
+            }
+        )
+    else:
+        # Group syllabus topics by unit_number cleanly and process in batches
+        by_unit: dict[int, list[SyllabusTopic]] = {}
+        unit_titles: dict[int, str] = {}
+        for mt in main_topics:
+            by_unit.setdefault(mt.unit_number, []).append(mt)
+            unit_titles.setdefault(mt.unit_number, mt.unit_title)
+
+        total_mt = max(1, len(main_topics))
+        done_mt = 0
+        for u_num in sorted(by_unit.keys()):
+            u_topics = by_unit[u_num]
+            u_title = unit_titles.get(u_num, f"Unit {u_num}")
+            topic_entries = []
+            sup_cnt = 0
+            miss_cnt = 0
+
+            for mt in u_topics:
+                done_mt += 1
+                if progress_cb:
+                    progress_cb(round(10 + 82 * done_mt / total_mt, 1), f"unit_{u_num}_topic_{done_mt}_of_{total_mt}")
+                subs = children_by_parent.get(mt.id, [])
+                _, _, _, ctxs = _gather_revision_contexts(
+                    db,
+                    vector_store,
+                    user_id,
+                    subject_id=subj.id if subj else subject_id,
+                    topic_id=mt.id,
+                    unit_number=u_num,
+                    document_ids=clean_doc_ids or None,
+                )
+                # Strict topic guard when scoped to selected document_ids: require lexical relevance so missing units don't false-match
+                if clean_doc_ids and ctxs:
+                    toks = {
+                        w for w in re.findall(r"[a-z0-9]+", mt.topic_title.lower())
+                        if len(w) >= 4 and w not in {"introduction", "overview", "concepts", "basics", "fundamentals"}
+                    }
+                    if "cia" in mt.topic_title.lower():
+                        toks.update({"confidentiality", "integrity", "availability"})
+                    if toks:
+                        ctxs = [c for c in ctxs if any(tw in c["text"].lower() for tw in toks)]
+
+                if not ctxs or mt.material_coverage_status == "missing" and not clean_doc_ids and not any(
+                    any(w in c["text"].lower() for w in re.findall(r"[a-z0-9]{4,}", mt.topic_title.lower()))
+                    for c in ctxs
+                ):
+                    miss_cnt += 1
+                    missing_topics.append({"topic_id": mt.id, "unit_number": u_num, "topic_title": mt.topic_title})
+                    topic_entries.append(
+                        {
+                            "topic_id": mt.id,
+                            "topic_title": mt.topic_title,
+                            "subtopics": [s.topic_title for s in subs],
+                            "insufficient_evidence": True,
+                            "message": f"Insufficient uploaded study material covering '{mt.topic_title}'.",
+                            "data": {},
+                            "revision_questions": [],
+                            "citations": [],
+                        }
+                    )
+                    continue
+
+                sup_cnt += 1
+                raw_payload, cits = _build_mode_payload(mode, mt.topic_title, subs, ctxs)
+                payload = _dedupe_topic_payload(mode, raw_payload, seen_terms, seen_cards, seen_points)
+                rev_qs = _build_revision_questions(mt.topic_title, ctxs, seen_questions, max_q=2)
+                for c in cits:
+                    if c not in all_citations:
+                        all_citations.append(c)
+                if mode == "flashcards":
+                    for card in payload.get("cards", []):
+                        unified_cards.append(
+                            {**card, "topic_id": mt.id, "topic_title": mt.topic_title, "unit_number": u_num}
+                        )
+                topic_entries.append(
+                    {
+                        "topic_id": mt.id,
+                        "topic_title": mt.topic_title,
+                        "subtopics": [s.topic_title for s in subs],
+                        "insufficient_evidence": False,
+                        "data": payload,
+                        "revision_questions": rev_qs,
+                        "citations": cits,
+                    }
+                )
+
+            units_out.append(
+                {
+                    "unit_number": u_num,
+                    "unit_title": u_title,
+                    "supported_count": sup_cnt,
+                    "missing_count": miss_cnt,
+                    "topics": topic_entries,
+                }
+            )
+
+    total_supported = sum(u["supported_count"] for u in units_out)
+    total_topics_cnt = sum(len(u["topics"]) for u in units_out)
+    insufficient_all = total_supported == 0
+    content: dict[str, Any] = {
+        "scope": scope,
+        "concept_title": concept_title,
+        "unit_number": unit_number if scope == "unit" else None,
+        "stats": {
+            "total_units": len(units_out),
+            "total_topics": total_topics_cnt,
+            "supported_topics": total_supported,
+            "missing_topics_count": len(missing_topics),
+            "total_flashcards": len(unified_cards),
+        },
+        "missing_topics": missing_topics,
+        "units": units_out,
+    }
+    if mode == "flashcards":
+        content["cards"] = unified_cards
+    if insufficient_all:
+        content["message"] = (
+            f"No uploaded study materials support topics in '{concept_title}'. "
+            "Upload relevant notes or check Material Source filters."
+        )
+    return concept_title, content, all_citations, insufficient_all
+
+
 def generate_or_get_revision(
     db: Session,
     vector_store: StudyMateVectorStore,
@@ -693,11 +1076,77 @@ def generate_or_get_revision(
     topic_id: str | None = None,
     unit_number: int | None = None,
     document_ids: list[str] | None = None,
+    scope: str = "topic",
     mode: str = "summary",
     force_refresh: bool = False,
+    progress_cb: Any | None = None,
 ) -> RevisionArtifact:
     """Return cached RevisionArtifact if present (unless force_refresh=True or document_ids scoped), or build & persist."""
     clean_doc_ids = [str(d).strip() for d in (document_ids or []) if str(d).strip()]
+    eff_scope = scope if scope in {"topic", "unit", "subject"} else "topic"
+    if eff_scope in {"unit", "subject"} and not topic_id:
+        subj = db.get(Subject, subject_id) if subject_id else None
+        subj_name = subj.name if subj and subj.user_id == user_id else "Subject"
+        cache_title = f"{subj_name} [unit:{unit_number}]" if eff_scope == "unit" and unit_number is not None else f"{subj_name} [subject_scope]"
+        existing_scoped_q = db.query(RevisionArtifact).filter(
+            RevisionArtifact.user_id == user_id,
+            RevisionArtifact.mode == mode,
+            RevisionArtifact.topic_id.is_(None),
+            RevisionArtifact.concept_title == cache_title,
+        )
+        if subject_id:
+            existing_scoped_q = existing_scoped_q.filter(RevisionArtifact.subject_id == subject_id)
+        existing_scoped = existing_scoped_q.order_by(RevisionArtifact.updated_at.desc()).first()
+        if existing_scoped is not None and not force_refresh and not clean_doc_ids:
+            return existing_scoped
+
+        display_title, content, citations, insufficient = _build_scoped_unit_or_subject_revision(
+            db=db,
+            vector_store=vector_store,
+            user_id=user_id,
+            subject_id=subject_id,
+            unit_number=unit_number,
+            clean_doc_ids=clean_doc_ids,
+            scope=eff_scope,
+            mode=mode,
+            progress_cb=progress_cb,
+        )
+        content["display_title"] = display_title
+        now = datetime.now(timezone.utc)
+        if existing_scoped is not None and not clean_doc_ids:
+            existing_scoped.subject_id = subject_id
+            existing_scoped.concept_title = cache_title
+            existing_scoped.content_json = json.dumps(content, ensure_ascii=False)
+            existing_scoped.citations_json = json.dumps(citations, ensure_ascii=False)
+            existing_scoped.insufficient_evidence = insufficient
+            existing_scoped.updated_at = now
+            db.commit()
+            db.refresh(existing_scoped)
+            return existing_scoped
+
+        art = RevisionArtifact(
+            user_id=user_id,
+            subject_id=subject_id,
+            topic_id=None,
+            mode=mode,
+            concept_title=cache_title if not clean_doc_ids else f"{display_title} (Filtered)",
+            content_json=json.dumps(content, ensure_ascii=False),
+            citations_json=json.dumps(citations, ensure_ascii=False),
+            insufficient_evidence=insufficient,
+            created_at=now,
+            updated_at=now,
+        )
+        if not clean_doc_ids:
+            db.add(art)
+            db.commit()
+            db.refresh(art)
+        else:
+            # Return transient-friendly persisted response or store under filtered title cleanly
+            db.add(art)
+            db.commit()
+            db.refresh(art)
+        return art
+
     concept_title, topic, child_topics, contexts = _gather_revision_contexts(
         db, vector_store, user_id, subject_id, topic_id, unit_number, document_ids=clean_doc_ids or None
     )
@@ -728,16 +1177,10 @@ def generate_or_get_revision(
         insufficient = True
     else:
         insufficient = False
-        if mode == "keywords":
-            content, citations = _build_keywords_content(concept_title, contexts)
-        elif mode == "visual":
-            content, citations = _build_visual_content(concept_title, child_topics, contexts)
-        elif mode == "flashcards":
-            content, citations = _build_flashcards_content(concept_title, contexts)
-        elif mode == "cheatsheet":
-            content, citations = _build_cheatsheet_content(concept_title, child_topics, contexts)
-        else:
-            content, citations = _build_summary_content(concept_title, child_topics, contexts)
+        content, citations = _build_mode_payload(mode, concept_title, child_topics, contexts)
+        rev_qs = _build_revision_questions(concept_title, contexts, [], max_q=3)
+        if rev_qs:
+            content["revision_questions"] = rev_qs
 
     now = datetime.now(timezone.utc)
     if existing is not None:

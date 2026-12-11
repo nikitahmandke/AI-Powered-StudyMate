@@ -350,15 +350,15 @@ def _run_trocr_lines(
     bos_id = getattr(proc.tokenizer, "bos_token_id", None)
     special_ids = {x for x in (eos_id, pad_id, bos_id) if x is not None}
 
-    with torch.no_grad():
-        for i in range(0, total_lines, 6):
+    with torch.inference_mode():
+        for i in range(0, total_lines, 8):
             if cancel_check and cancel_check():
                 raise ExtractionCancelledError("OCR cancelled by user.")
-            batch = pil_lines[i : i + 6]
+            batch = pil_lines[i : i + 8]
             px = proc(images=batch, return_tensors="pt").pixel_values
             gen_out = model.generate(
                 px,
-                max_new_tokens=48,
+                max_new_tokens=40,
                 output_scores=True,
                 return_dict_in_generate=True,
             )
@@ -406,10 +406,27 @@ def _run_trocr_lines(
     return "\n".join(texts).strip(), total_lines, avg_conf, line_details
 
 
+def _looks_garbled_ocr_line(text: str, conf: float) -> bool:
+    """Detect handwritten lines where RapidOCR SVTR emitted garbled concatenated/mixed-case tokens."""
+    if conf < 78.0:
+        return True
+    words = text.split()
+    if not words:
+        return True
+    suspect = 0
+    for w in words:
+        alpha = re.sub(r"[^A-Za-z]", "", w)
+        if len(alpha) >= 8 and re.search(r"[a-z][A-Z]", alpha):
+            suspect += 1
+        elif len(alpha) >= 12 and not any(v in alpha.lower() for v in "aeiou"):
+            suspect += 1
+    return suspect >= max(1, len(words) // 3)
+
+
 def _group_rapidocr_reading_order(
-    raw_items: list[Any], img_w: int
-) -> tuple[list[str], list[dict[str, Any]], list[tuple[np.ndarray, int]]]:
-    """Sort RapidOCR (DBNet box, text, score) detections into natural top-to-bottom, left-to-right lines."""
+    raw_items: list[Any], img_w: int, img_h: int
+) -> tuple[list[str], list[dict[str, Any]], list[tuple[int, int, int, int]]]:
+    """Sort RapidOCR (DBNet box, text, score) detections into reading-order lines with row bounding boxes."""
     parsed: list[dict[str, Any]] = []
     for item in raw_items:
         if not item or len(item) < 3:
@@ -433,7 +450,6 @@ def _group_rapidocr_reading_order(
             }
         )
 
-    # Sort top-to-bottom and group fragments on the same baseline
     parsed.sort(key=lambda r: (r["yc"], r["x0"]))
     rows: list[list[dict[str, Any]]] = []
     for rec in parsed:
@@ -448,10 +464,9 @@ def _group_rapidocr_reading_order(
         if not placed:
             rows.append([rec])
 
-    # Avoid giant left-vs-right cross-column merge only when huge horizontal gap on full page
     lines_out: list[str] = []
     details_out: list[dict[str, Any]] = []
-    low_conf_crops: list[tuple[np.ndarray, int]] = []
+    row_bboxes: list[tuple[int, int, int, int]] = []
     for row in rows:
         row.sort(key=lambda r: r["x0"])
         joined = " ".join(r["text"] for r in row if r["text"]).strip()
@@ -459,7 +474,12 @@ def _group_rapidocr_reading_order(
         if not cleaned:
             continue
         row_conf = round(float(np.mean([r["conf"] for r in row])), 2)
+        bx0 = max(0, int(min(r["x0"] for r in row)) - 6)
+        by0 = max(0, int(min(r["y0"] for r in row)) - 4)
+        bx1 = min(img_w, int(max(r["x1"] for r in row)) + 6)
+        by1 = min(img_h, int(max(r["y1"] for r in row)) + 4)
         lines_out.append(cleaned)
+        row_bboxes.append((bx0, by0, bx1, by1))
         details_out.append(
             {
                 "line_number": len(details_out) + 1,
@@ -468,18 +488,19 @@ def _group_rapidocr_reading_order(
                 "low_confidence": row_conf < 60.0,
             }
         )
-    return lines_out, details_out, low_conf_crops
+    return lines_out, details_out, row_bboxes
 
 
 def extract_text_hybrid_ocr(
     image: Image.Image,
     prefer_handwritten: bool = False,
+    ocr_mode: str = "fast",
     tesseract_conf_threshold: float = 65.0,
     allow_trocr_fallback: bool = True,
     line_progress_cb: Optional[Callable[[int, int], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> OCRResult:
-    """Fast CPU hybrid OCR: RapidOCR (DBNet line detection + SVTR) with Tesseract & TrOCR rescue."""
+    """Fast/Accurate CPU hybrid OCR: RapidOCR DBNet+SVTR with confidence-based TrOCR handwriting rescue."""
     try:
         if cancel_check and cancel_check():
             raise ExtractionCancelledError("OCR cancelled by user.")
@@ -495,7 +516,9 @@ def extract_text_hybrid_ocr(
                 error_message="Image dimensions too small for OCR.",
             )
 
-        # Single tight line crop: preserve existing TrOCR-first path for IAM single-line handwriting accuracy
+        mode = "accurate" if str(ocr_mode).lower() == "accurate" else "fast"
+
+        # Single tight line crop: preserve TrOCR-first path for IAM single-line handwriting accuracy
         if oriented.height < 120:
             gray = preprocess_for_ocr(oriented, correct_geometry=False)
             psm = 7
@@ -525,7 +548,7 @@ def extract_text_hybrid_ocr(
 
         # Multi-line page: printed documents check Tesseract first unless prefer_handwritten=True
         if not prefer_handwritten:
-            gray = preprocess_for_ocr(oriented, correct_geometry=True)
+            gray = preprocess_for_ocr(oriented, correct_geometry=(mode == "accurate"))
             tess_text, tess_conf = _run_tesseract(gray, psm=6)
             if tess_conf >= tesseract_conf_threshold and sum(c.isalnum() for c in tess_text) >= 12:
                 return OCRResult(
@@ -539,19 +562,61 @@ def extract_text_hybrid_ocr(
         if cancel_check and cancel_check():
             raise ExtractionCancelledError("OCR cancelled by user.")
 
-        # Primary fast & ruled-paper-immune handwritten engine: RapidOCR DBNet + SVTR (~3-8s/page on CPU)
+        # Primary fast & ruled-paper-immune handwritten engine: RapidOCR DBNet + SVTR
         rgb_arr = np.array(oriented)
         h0, w0 = rgb_arr.shape[:2]
-        if max(h0, w0) > 1800:
+        max_dim = 1280 if mode == "fast" else 1550
+        if max(h0, w0) > max_dim:
             import cv2
 
-            s = 1800.0 / float(max(h0, w0))
+            s = float(max_dim) / float(max(h0, w0))
             rgb_arr = cv2.resize(rgb_arr, (int(w0 * s), int(h0 * s)), interpolation=cv2.INTER_AREA)
 
         rapid = get_model_manager().get_rapidocr()
         raw_res, _ = rapid(rgb_arr)
         if raw_res:
-            lines_out, details_out, _ = _group_rapidocr_reading_order(raw_res, rgb_arr.shape[1])
+            lines_out, details_out, row_bboxes = _group_rapidocr_reading_order(
+                raw_res, rgb_arr.shape[1], rgb_arr.shape[0]
+            )
+
+            # In Accurate Mode, selectively route ONLY garbled or low-confidence lines to batched TrOCR
+            used_trocr_rescue = False
+            if (
+                mode == "accurate"
+                and allow_trocr_fallback
+                and prefer_handwritten
+                and lines_out
+            ):
+                hard_indices = [
+                    idx
+                    for idx, (ln_txt, det) in enumerate(zip(lines_out, details_out))
+                    if _looks_garbled_ocr_line(ln_txt, float(det.get("confidence", 0.0)))
+                ]
+                # Bound worst-case CPU TrOCR rescue per page while replacing weakest lines cleanly
+                if hard_indices:
+                    import cv2
+
+                    gray_rgb = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2GRAY)
+                    crops: list[np.ndarray] = []
+                    picked_idxs: list[int] = []
+                    for idx in hard_indices[:16]:
+                        x0, y0, x1, y1 = row_bboxes[idx]
+                        if (x1 - x0) >= 16 and (y1 - y0) >= 10:
+                            crops.append(gray_rgb[y0:y1, x0:x1])
+                            picked_idxs.append(idx)
+                    if crops:
+                        tr_txt, _, _, tr_det = _run_trocr_lines(
+                            crops, progress_cb=line_progress_cb, cancel_check=cancel_check
+                        )
+                        if tr_txt and tr_det:
+                            used_trocr_rescue = True
+                            for orig_idx, td in zip(picked_idxs, tr_det):
+                                cand = td.get("text", "").strip()
+                                if len(cand) >= 3 and sum(c.isalnum() for c in cand) >= 2:
+                                    lines_out[orig_idx] = cand
+                                    details_out[orig_idx]["text"] = cand
+                                    details_out[orig_idx]["engine_rescued"] = "trocr"
+
             if line_progress_cb and lines_out:
                 line_progress_cb(len(lines_out), len(lines_out))
             joined = "\n".join(lines_out).strip()
@@ -560,14 +625,14 @@ def extract_text_hybrid_ocr(
                 avg_conf = round(float(np.mean([d["confidence"] for d in details_out])), 2) if details_out else 65.0
                 return OCRResult(
                     text=joined,
-                    engine="hybrid",
+                    engine="hybrid_trocr" if used_trocr_rescue else "hybrid",
                     avg_confidence=avg_conf,
                     low_confidence_warning=avg_conf < 60.0,
                     line_count=len(lines_out),
                     line_details=details_out,
                 )
 
-        # Fallback: OpenCV geometry/illumination preprocessing + TrOCR when RapidOCR missed sparse faint ink
+        # Fallback: OpenCV geometry/illumination preprocessing + TrOCR when RapidOCR missed faint ink
         gray = preprocess_for_ocr(oriented, correct_geometry=True)
         if allow_trocr_fallback:
             lines = segment_text_lines(gray)
